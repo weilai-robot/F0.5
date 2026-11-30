@@ -18,6 +18,8 @@
 #   python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8 --fresh --boot
 #                                    # 逐试次重启栈: spawn 即起点零偏差, 试次间零耦合
 #                                    # （走回模式会串累积: 11-30 smoke 实锤试次2定位劣化）
+#   python3 r2s_chain.py goalclient --x -3.22 --y 3.24 --yaw 180
+#                                    # 裸 goal client（栈已在时）: send 看门狗单步调试
 #
 # ── agent 用法（同一条路，多三个机器接口）──
 #   python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/out.json
@@ -37,6 +39,11 @@
 #     焚掉 nav2 pane, no-start 根因只剩 bag 旁证; 无条件全抓, 不做失败预判）
 #   - 非到达腿自动定性 no_start（启动竞态）: 录包存活且全程零 /cmd_vel
 #     → leg.no_start=true, verdict 计数（11-30 A/B 三例签名固化进链）
+#   - goal 发送默认走内置 goalclient（send 响应看门狗, 11-30 no-start 定谳修法）:
+#     send 后 --send-timeout(15s) 无 Goal accepted → 重发 ×--max-attempts(3);
+#     受理后 --cmd-watchdog(20s) 无 /cmd_vel 活动样本 → 取消重发; 总预算
+#     goal-timeout 不变。状态经 R2S_GOALCLIENT json 终行回报, attempts/
+#     send_lag_s/first_cmd_delay_s 落 results.json; 客户端崩溃自动回退 legacy CLI
 #   - --repeat 试次间自动走回 --start 起点（sim 无 teleport API 的诚实替代）；
 #     每试次记 start_dev_m 落点起点偏差, verdict 汇总到达率
 # ============================================================
@@ -61,6 +68,8 @@ MAX_LOAD = 20.0          # 81 40 核机门槛（11-24 教训）
 TF_LAG_GREEN = 0.5       # 绿：stamp 与 clock 差 ≤0.5s
 TF_LAG_GATE = 2.0        # 闸：>2s 拒跑
 GOAL_TIMEOUT = 200
+# goalclient（send 响应看门狗）默认参数 — main() 按命令行覆写（11-30 no-start 修法）
+GOAL_CLIENT_CFG = {'send_timeout': 15.0, 'cmd_watchdog': 20.0, 'max_attempts': 3}
 
 TOPICS = ['/mujoco/ground_truth', '/cmd_vel', '/cmd_vel_limiter', '/Odometry', '/tf']
 
@@ -99,8 +108,22 @@ def parse_gt_text(text):
     return vals if len(vals) >= 10 else None
 
 
+def goalclient_json(out):
+    """goalclient 的 R2S_GOALCLIENT json 终行 → dict（无则 None）。"""
+    m = re.search(r'R2S_GOALCLIENT\s*(\{.*\})', out)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except Exception:
+        return None
+
+
 def status_from_output(out, rc):
-    """ros2 action send_goal 输出 → 状态串。"""
+    """goalclient json 终行（优先）/ ros2 action send_goal 输出 → 状态串。"""
+    gc = goalclient_json(out)
+    if gc and gc.get('status'):
+        return gc['status']
     st = None
     for m in re.finditer(r'Goal finished with status: (\w+)', out):
         st = m.group(1)
@@ -304,6 +327,152 @@ def next_bag_dir(bagroot, name):
     return d
 
 
+# ---------- goalclient（send 响应看门狗, 11-30 no-start 定谳修法） ----------
+
+def goalclient_cmd(env, x, y, yaw_deg, goal_timeout):
+    """以子进程跑内置 goalclient（继承已 source 的 env, rclpy 可导入）。
+    返回 (out, rc)。rc: 0=终态 124=预算耗尽/未受理；崩溃无 json 终行, 调用方回退。"""
+    cfg = GOAL_CLIENT_CFG
+    argv = [sys.executable, os.path.abspath(__file__), 'goalclient',
+            '--x', str(x), '--y', str(y), '--yaw', str(yaw_deg),
+            '--goal-timeout', str(goal_timeout),
+            '--send-timeout', str(cfg['send_timeout']),
+            '--cmd-watchdog', str(cfg['cmd_watchdog']),
+            '--max-attempts', str(cfg['max_attempts'])]
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True,
+                           timeout=goal_timeout + 60)
+        return r.stdout + r.stderr, r.returncode
+    except subprocess.TimeoutExpired as e:   # 内部预算兜底, 理论不可达
+        out = e.stdout or ''
+        if isinstance(out, bytes):
+            out = out.decode(errors='replace')
+        return out, 124
+
+
+def goalclient_main(a):
+    """goalclient 子命令: 带 send 响应看门狗的小 action client。
+
+    背景（11-30 no-start 定谳）: 一次性 `timeout N ros2 action send_goal` 把
+    发/收/等结果捏在一起, 无法只对 send 段设超时——goal-response DDS 竞态下
+    request 配对而 response 未配对, 客户端永远等不到 "Goal accepted", 卡死到
+    外层 timeout（真机 11-26 172456 同签名）。看门狗:
+      - send 后 send_timeout 秒无响应/被拒 → 重发（≤max_attempts; 迟到的旧
+        响应即使让 BT 开跑, 重发的 goal 也会被 nav2 抢占语义接住, 无害）
+      - 受理后 cmd_watchdog 秒无 /cmd_vel 活动样本（|v|>0.05, 同指纹口径）
+        → 取消重发（兜底其余冷启动形态）
+      - 总预算 goal_timeout 秒（自首次 send 起算）
+    终局打一行 R2S_GOALCLIENT {json}（status/attempts/send_lag_s/
+    first_cmd_delay_s/cmd_samples）→ status_from_output 解析 + results.json 取证。
+    退出码: 0=终态 124=预算耗尽/未受理；崩溃（无 json 行）上层回退 legacy CLI。
+    """
+    import rclpy
+    from rclpy.action import ActionClient
+    from nav2_msgs.action import NavigateToPose
+    from geometry_msgs.msg import PoseStamped, Twist
+
+    STATUS_MAP = {4: 'SUCCEEDED', 5: 'ABORTED', 6: 'CANCELED'}  # GoalStatus 枚举值
+    yaw = math.radians(a.yaw or 0.0)
+    goal = NavigateToPose.Goal()
+    goal.pose = PoseStamped()
+    goal.pose.header.frame_id = 'map'
+    goal.pose.pose.position.x = float(a.x)
+    goal.pose.pose.position.y = float(a.y)
+    goal.pose.pose.orientation.z = math.sin(yaw / 2)
+    goal.pose.pose.orientation.w = math.cos(yaw / 2)
+
+    info = {'status': 'NO_ACCEPT', 'attempts': 0, 'send_lag_s': None,
+            'first_cmd_delay_s': None, 'cmd_samples': 0}
+    cmd = {'total': 0, 'active': 0, 'first_delay': None, 'accept_t': None}
+
+    def on_cmd(m):
+        if abs(m.linear.x) > 0.05 or abs(m.angular.z) > 0.05:   # 同指纹口径
+            cmd['total'] += 1
+            cmd['active'] += 1
+            if cmd['first_delay'] is None and cmd['accept_t'] is not None:
+                cmd['first_delay'] = time.monotonic() - cmd['accept_t']
+
+    rclpy.init()
+    node = rclpy.create_node('r2s_goalclient_%d' % os.getpid())
+    node.create_subscription(Twist, '/cmd_vel', on_cmd, 10)
+    client = ActionClient(node, NavigateToPose, '/navigate_to_pose')
+
+    def cancel(gh):
+        try:
+            cf = gh.cancel_goal_async()
+            rclpy.spin_until_future_complete(node, cf, timeout_sec=5.0)
+        except Exception:
+            pass
+
+    try:
+        if not client.wait_for_server(timeout_sec=10.0):
+            info['status'] = 'NO_SERVER'
+            info['send_lag_s'] = None
+            _emit_goalclient(info, cmd)
+            return 124
+        total_deadline = time.monotonic() + a.goal_timeout
+        terminal = False
+        while (info['attempts'] < a.max_attempts
+               and time.monotonic() < total_deadline - 5):
+            info['attempts'] += 1
+            t_send = time.monotonic()
+            fut = client.send_goal_async(goal)
+            rclpy.spin_until_future_complete(node, fut,
+                                             timeout_sec=a.send_timeout)
+            if not fut.done():
+                log('goalclient: attempt %d send 响应 %.0fs 超时'
+                    '（DDS goal-response 竞态）→ 重发'
+                    % (info['attempts'], a.send_timeout))
+                continue
+            gh = fut.result()
+            if not gh.accepted:
+                log('goalclient: attempt %d goal 被拒 → 重发' % info['attempts'])
+                continue
+            info['send_lag_s'] = round(time.monotonic() - t_send, 2)
+            cmd['active'] = 0
+            cmd['first_delay'] = None
+            cmd['accept_t'] = time.monotonic()
+            res_fut = gh.get_result_async()
+            # 受理后 cmd_vel 看门狗: 超窗无活动样本 → 取消重发
+            wd_end = cmd['accept_t'] + a.cmd_watchdog
+            while (cmd['active'] == 0 and not res_fut.done()
+                   and time.monotonic() < wd_end):
+                rclpy.spin_once(node, timeout_sec=0.2)
+            if cmd['active'] == 0 and not res_fut.done():
+                log('goalclient: attempt %d 受理后 %.0fs 零 /cmd_vel → 取消重发'
+                    % (info['attempts'], a.cmd_watchdog))
+                cancel(gh)
+                continue
+            while not res_fut.done() and time.monotonic() < total_deadline:
+                rclpy.spin_once(node, timeout_sec=0.5)
+            if res_fut.done():
+                st = int(res_fut.result().status)
+                info['status'] = STATUS_MAP.get(st, 'UNKNOWN(%d)' % st)
+                terminal = st in STATUS_MAP
+            else:
+                info['status'] = 'TIMEOUT'
+                cancel(gh)
+            break
+        _emit_goalclient(info, cmd)
+        return 0 if terminal else 124
+    finally:
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+        try:
+            rclpy.shutdown()
+        except Exception:
+            pass
+
+
+def _emit_goalclient(info, cmd):
+    info['cmd_samples'] = cmd['total']
+    info['first_cmd_delay_s'] = (round(cmd['first_delay'], 2)
+                                 if cmd['first_delay'] is not None else None)
+    print('R2S_GOALCLIENT ' + json.dumps(info), flush=True)
+
+
 def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     yaw = math.radians(yaw_deg)
     qz, qw = math.sin(yaw / 2), math.cos(yaw / 2)
@@ -324,16 +493,27 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
                  '{x: %s, y: %s, z: 0.0}, orientation: {x: 0.0, y: 0.0, '
                  'z: %.6f, w: %.6f}}}}' % (x, y, qz, qw))
     resfile = bagroot / ('result_%s.txt' % name)
+    # goal 发送: 默认 goalclient（send 响应看门狗, 11-30 no-start 定谳修法）;
+    # 客户端崩溃（无 json 终行）才回退 legacy 一次性 CLI（发/收一体无 send 段超时）。
+    out, rc = None, None
     try:
-        r = subprocess.run(
-            ['timeout', str(goal_timeout), 'ros2', 'action', 'send_goal',
-             '/navigate_to_pose', 'nav2_msgs/action/NavigateToPose', goal_yaml],
-            env=env, capture_output=True, text=True, timeout=goal_timeout + 15)
-        out, rc = r.stdout + r.stderr, r.returncode
-    except subprocess.TimeoutExpired as e:
-        out, rc = (e.stdout or b''), 124
-        if isinstance(out, bytes):
-            out = out.decode(errors='replace')
+        out, rc = goalclient_cmd(env, x, y, yaw_deg, goal_timeout)
+        if 'R2S_GOALCLIENT' not in out:
+            raise RuntimeError('goalclient 无 json 终行 (rc=%d)' % rc)
+    except Exception as e:
+        log('goalclient 异常(%s) → 回退 legacy send_goal CLI' % e)
+        out = None
+    if out is None:
+        try:
+            r = subprocess.run(
+                ['timeout', str(goal_timeout), 'ros2', 'action', 'send_goal',
+                 '/navigate_to_pose', 'nav2_msgs/action/NavigateToPose', goal_yaml],
+                env=env, capture_output=True, text=True, timeout=goal_timeout + 15)
+            out, rc = r.stdout + r.stderr, r.returncode
+        except subprocess.TimeoutExpired as e:
+            out, rc = (e.stdout or b''), 124
+            if isinstance(out, bytes):
+                out = out.decode(errors='replace')
     resfile.write_text(out)
     dur = time.time() - t0
 
@@ -348,6 +528,9 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     leg = {'name': name, 'goal': {'x': x, 'y': y, 'yaw_deg': yaw_deg},
            'status': status, 'ok': status == 'SUCCEEDED',
            'dur_s': round(dur, 1), 'bag': str(bag)}
+    gc = goalclient_json(out)
+    if gc:
+        leg['goalclient'] = gc   # attempts/send_lag_s/first_cmd_delay_s 取证落盘
     if gt0 and gt1:
         err = math.hypot(x - gt1[1], y - gt1[2])
         leg.update(start_pos=[round(gt0[1], 3), round(gt0[2], 3)],
@@ -574,9 +757,11 @@ def main():
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180\n'
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8\n'
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8 --fresh --boot\n'
+               '  人:  python3 r2s_chain.py goalclient --x -3.22 --y 3.24 --yaw 180\n'
                '  agent: python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/o.json\n'
                '退出码: 0=全绿 2=preflight 拒跑 3=有腿失败')
-    ap.add_argument('cmd', choices=['preflight', 'leg', 'pass1', 'pass2', 'goals'])
+    ap.add_argument('cmd', choices=['preflight', 'leg', 'pass1', 'pass2', 'goals',
+                                    'goalclient'])
     ap.add_argument('operand', nargs='?', help='leg 模式: 腿名; goals 模式: JSON 数组')
     ap.add_argument('--x', type=float, help='leg 模式: 目标 x')
     ap.add_argument('--y', type=float, help='leg 模式: 目标 y')
@@ -590,6 +775,15 @@ def main():
     ap.add_argument('--kill-session', action='store_true', help='跑完收摊 tmux session（--boot 才有意义）')
     ap.add_argument('--max-load', type=float, default=MAX_LOAD)
     ap.add_argument('--goal-timeout', type=float, default=GOAL_TIMEOUT)
+    ap.add_argument('--send-timeout', type=float,
+                    default=GOAL_CLIENT_CFG['send_timeout'],
+                    help='goalclient: send 响应超时(秒, 无 Goal accepted 即重发)')
+    ap.add_argument('--cmd-watchdog', type=float,
+                    default=GOAL_CLIENT_CFG['cmd_watchdog'],
+                    help='goalclient: 受理后无 /cmd_vel 活动超时(秒, 取消重发)')
+    ap.add_argument('--max-attempts', type=int,
+                    default=GOAL_CLIENT_CFG['max_attempts'],
+                    help='goalclient: 最大发送尝试次数')
     ap.add_argument('--repeat', type=int, default=1,
                     help='单腿 spec 独立试次次数（腿间自动走回起点）')
     ap.add_argument('--start', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
@@ -604,6 +798,9 @@ def main():
 
     global _LOGFH
     _LOGFH = open(a.log, 'a', buffering=1)
+    GOAL_CLIENT_CFG.update(send_timeout=a.send_timeout,
+                           cmd_watchdog=a.cmd_watchdog,
+                           max_attempts=max(a.max_attempts, 1))
 
     # 域纪律: 未设置拒跑（防占人类域 0）
     domain = a.domain if a.domain is not None else (
@@ -613,6 +810,12 @@ def main():
                  '  手动: export ROS_DOMAIN_ID=44 或加 --domain 44')
     if domain == 0:
         log('⚠️  --domain 0 显式指定：这是人类默认域，AI 永不占（人自担）')
+
+    if a.cmd == 'goalclient':
+        if a.x is None or a.y is None:
+            sys.exit('[FATAL] goalclient 需 --x --y（--yaw 可选）')
+        os.environ['ROS_DOMAIN_ID'] = str(domain)
+        sys.exit(goalclient_main(a))
     if a.fresh and not a.boot:
         sys.exit('[FATAL] --fresh 需要 --boot（逐试次重启栈没有 boot 权限无从谈起）')
     if a.fresh and a.start:

@@ -13,6 +13,8 @@
 #   python3 r2s_chain.py pass1                     # 全链 A→S1→B→S2→C (yaw=0)
 #   python3 r2s_chain.py pass2                     # yaw 对齐真机协议链 6 腿
 #   python3 r2s_chain.py goals '[{"name":"D","x":1.0,"y":2.0,"yaw_deg":90}]'
+#   python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8
+#                                    # 同点独立试次×8（腿间自动走回起点, A/B 用）
 #
 # ── agent 用法（同一条路，多三个机器接口）──
 #   python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/out.json
@@ -27,6 +29,8 @@
 #   - /mujoco/ground_truth 无数据拒跑（栈没起/域不对）
 #   - 链中某腿失败不中断后续腿（抢占自愈），最后汇总+退出码 3
 #   - 全程结束自动 stand_mode（walk 零令蠕漂教训）
+#   - --repeat 试次间自动走回 --start 起点（sim 无 teleport API 的诚实替代）；
+#     每试次记 start_dev_m 落点起点偏差, verdict 汇总到达率
 # ============================================================
 import argparse
 import json
@@ -260,7 +264,8 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
            'dur_s': round(dur, 1), 'bag': str(bag)}
     if gt0 and gt1:
         err = math.hypot(x - gt1[1], y - gt1[2])
-        leg.update(landing=[round(gt1[1], 3), round(gt1[2], 3)],
+        leg.update(start_pos=[round(gt0[1], 3), round(gt0[2], 3)],
+                   landing=[round(gt1[1], 3), round(gt1[2], 3)],
                    err_m=round(err, 2),
                    yaw_resid_deg=round(abs(yaw_err_deg(yaw, gt1[6])), 1),
                    col=gt1[8], path_m=round(gt1[9] - gt0[9], 2),
@@ -332,13 +337,85 @@ def print_table(legs):
                l.get('col', -1), l.get('path_m', float('nan'))))
 
 
-def write_results(path, meta, pf, legs):
+def write_results(path, meta, pf, legs, verdict=None):
     ok_n = sum(1 for l in legs if l.get('ok'))
     doc = dict(meta, preflight=pf, legs=legs,
                summary={'total': len(legs), 'ok': ok_n,
                         'col_max': max([l.get('col', 0) for l in legs] or [0])})
+    if verdict is not None:
+        doc['verdict'] = verdict
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=1))
     return doc
+
+
+# ---------- repeat（同点独立试次 + verdict） ----------
+
+START_DEV_GATE = 0.3      # 起点偏差 ≤0.3m 免走回（走回本身也有落点误差）
+START_YAW_GATE = 15.0     # 起点朝向偏差 ≤15° 免走回
+
+
+def resolve_start(env, bagroot, start_arg):
+    """试次起点 → ((x,y,yaw_deg), src)。None=自动采集当前 GT 一次。"""
+    if start_arg:
+        return tuple(start_arg), 'arg'
+    gt = snap(env, bagroot, 'chain_start')
+    if not gt:
+        sys.exit('[FATAL] --start 未指定且 GT 自动采集失败（栈没起或域不对）')
+    yaw_deg = round(math.degrees(gt[6]), 1)
+    log('起点(自动采集 GT): (%.2f, %.2f) yaw=%.1f°' % (gt[1], gt[2], yaw_deg))
+    return (round(gt[1], 3), round(gt[2], 3), yaw_deg), 'gt_auto'
+
+
+def ensure_at_start(env, bagroot, start_pose, tag, goal_timeout):
+    """试次前确保站在起点附近；偏差超 gate 走回（走回失败不阻断试次）。"""
+    gt = snap(env, bagroot, tag + '_probe')
+    if gt:
+        dev = math.hypot(start_pose[0] - gt[1], start_pose[1] - gt[2])
+        dyaw = abs(wrap_deg(start_pose[2] - math.degrees(gt[6])))
+        if dev <= START_DEV_GATE and dyaw <= START_YAW_GATE:
+            return None   # 已在起点, 直接跑
+        log('  距起点 %.2fm/%.0f° 超出 gate(%.1fm/%.0f°), 走回...'
+            % (dev, dyaw, START_DEV_GATE, START_YAW_GATE))
+    else:
+        log('  GT 探针缺失, 保守走回起点...')
+    pos = run_leg(env, bagroot, tag + '_pos', *start_pose, goal_timeout)
+    return pos   # None/失败腿都由调用方记 start_dev 缺失, 不阻断试次
+
+
+def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
+    """单腿 spec × repeat 独立试次 → (legs, verdict)。腿间走回起点。"""
+    name, x, y, yaw = spec
+    start_pose, start_src = resolve_start(env, bagroot, start)
+    legs, pos_legs = [], []
+    for i in range(1, repeat + 1):
+        tname = name if i == 1 else '%s_r%d' % (name, i)
+        pos = ensure_at_start(env, bagroot, start_pose, tname, goal_timeout)
+        if pos is not None:
+            pos_legs.append(pos)
+            legs.append(pos)
+        leg = run_leg(env, bagroot, tname, x, y, yaw, goal_timeout)
+        if leg.get('start_pos'):
+            dev = math.hypot(start_pose[0] - leg['start_pos'][0],
+                             start_pose[1] - leg['start_pos'][1])
+            leg['start_dev_m'] = round(dev, 2)
+        legs.append(leg)
+    trials = [l for l in legs if not l['name'].endswith('_pos')]
+    ok_n = sum(1 for l in trials if l.get('ok'))
+    timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
+    devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
+    dev_missing = len(trials) - len(devs)
+    dev_max = round(max(devs), 2) if devs else None
+    verdict = {'leg': name, 'start': list(start_pose), 'start_src': start_src,
+               'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
+               'arrival_rate': round(ok_n / repeat, 2),
+               'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
+               'pos_legs': len(pos_legs)}
+    log('VERDICT %s: %d/%d arrived (timeout %d) start_dev≤%s%s pos_legs=%d'
+        % (name, ok_n, repeat, timeout_n,
+           ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
+           (' (GT缺失%d)' % dev_missing) if dev_missing else '',
+           len(pos_legs)))
+    return legs, verdict
 
 
 # ---------- main ----------
@@ -350,6 +427,7 @@ def main():
         epilog='示例:\n'
                '  人:  python3 r2s_chain.py preflight && python3 r2s_chain.py pass2\n'
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180\n'
+               '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8\n'
                '  agent: python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/o.json\n'
                '退出码: 0=全绿 2=preflight 拒跑 3=有腿失败')
     ap.add_argument('cmd', choices=['preflight', 'leg', 'pass1', 'pass2', 'goals'])
@@ -366,6 +444,11 @@ def main():
     ap.add_argument('--kill-session', action='store_true', help='跑完收摊 tmux session（--boot 才有意义）')
     ap.add_argument('--max-load', type=float, default=MAX_LOAD)
     ap.add_argument('--goal-timeout', type=float, default=GOAL_TIMEOUT)
+    ap.add_argument('--repeat', type=int, default=1,
+                    help='单腿 spec 独立试次次数（腿间自动走回起点）')
+    ap.add_argument('--start', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
+                    default=None,
+                    help='试次起点(度)（默认自动采集当前 GT; 走回该点用 run_leg）')
     ap.add_argument('--log', default=DEFAULT_LOG)
     a = ap.parse_args()
     # session 解析: CLI > env(navsim env 隔离契约) > 人手默认; 仅 --boot 真正消费
@@ -429,9 +512,15 @@ def main():
             sys.exit('[FATAL] goals JSON 解析失败: %s' % e)
     log('计划 %d 腿: %s' % (len(legs_spec), [s[0] for s in legs_spec]))
 
-    legs = []
-    for (name, x, y, yaw) in legs_spec:   # 链式: 腿间仅快照 ~6s, 零长空闲
-        legs.append(run_leg(env, bagroot, name, x, y, yaw, a.goal_timeout))
+    if a.repeat > 1 or a.start:
+        if len(legs_spec) > 1:
+            sys.exit('[FATAL] --repeat/--start 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
+        legs, verdict = run_repeat(env, bagroot, legs_spec[0], a.goal_timeout,
+                                   max(a.repeat, 1), a.start)
+    else:
+        legs, verdict = [], None
+        for (name, x, y, yaw) in legs_spec:   # 链式: 腿间仅快照 ~6s, 零长空闲
+            legs.append(run_leg(env, bagroot, name, x, y, yaw, a.goal_timeout))
 
     stand_down(env)
     snap(env, bagroot, 'final')
@@ -439,7 +528,7 @@ def main():
     out_json = Path(a.json) if a.json else bagroot / 'results.json'
     write_results(out_json, {'cmd': a.cmd, 'domain': domain,
                              'session': a.session if a.boot else None,
-                             'bagroot': str(bagroot)}, pf, legs)
+                             'bagroot': str(bagroot)}, pf, legs, verdict)
     log('results → %s' % out_json)
     if a.boot and a.kill_session:
         kill_session(a.session)

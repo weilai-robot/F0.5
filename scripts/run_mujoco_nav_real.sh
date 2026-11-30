@@ -27,6 +27,8 @@ SESSION_NAME="${SESSION_NAME:-f1_sim_nav_real}"
 AIMRT_CFG="x1_cfg_sim_nav_real.yaml"
 MODEL_NAME="xyber_x1_nav_real.xml"
 NAV2_MAP_YAML="robot_lab_20261030.yaml"          # 与真机同一张 GIMP 2D 图
+# humanoid_sim config/ 下的 nav2 参数文件（BT A/B 用: NAV2_PARAMS_YAML=nav2_mujoco_legacy_bt.yaml）
+NAV2_PARAMS_YAML="${NAV2_PARAMS_YAML:-nav2_mujoco.yaml}"
 ICP_MAP_PCD="mujoco_real_lab.pcd"                # sim 自采 ICP 图 (open3d_loc/maps/)
 FASTLIO_CONFIG="sim_module_mid360_custom.yaml"
 
@@ -283,7 +285,7 @@ tmux new-window -t "${SESSION_NAME}" -n "nav2"
 echo -e "${GREEN}  [5] Nav2 导航 (map=${NAV2_MAP_YAML}, 真机同图)${NC}"
 tmux send-keys -t "${SESSION_NAME}:5" "${TMUX_SOURCE}" Enter
 tmux send-keys -t "${SESSION_NAME}:5" \
-    "${DOMAIN_EXPORT}ros2 launch humanoid_sim navigation.launch.py map_yaml:=${NAV2_MAP_YAML}" Enter
+    "${DOMAIN_EXPORT}ros2 launch humanoid_sim navigation.launch.py map_yaml:=${NAV2_MAP_YAML} params_yaml:=${NAV2_PARAMS_YAML}" Enter
 
 sleep 2
 

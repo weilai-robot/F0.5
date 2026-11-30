@@ -32,6 +32,11 @@
 #   - /mujoco/ground_truth 无数据拒跑（栈没起/域不对）
 #   - 链中某腿失败不中断后续腿（抢占自愈），最后汇总+退出码 3
 #   - 全程结束自动 stand_mode（walk 零令蠕漂教训）
+#   - pane 留证: launcher tmux 各窗控制台输出 pipe-pane 全程落盘
+#     <bagroot>/logs/<试次>/<窗口>.log（11-30 教训: TIMEOUT 后 kill_session
+#     焚掉 nav2 pane, no-start 根因只剩 bag 旁证; 无条件全抓, 不做失败预判）
+#   - 非到达腿自动定性 no_start（启动竞态）: 录包存活且全程零 /cmd_vel
+#     → leg.no_start=true, verdict 计数（11-30 A/B 三例签名固化进链）
 #   - --repeat 试次间自动走回 --start 起点（sim 无 teleport API 的诚实替代）；
 #     每试次记 start_dev_m 落点起点偏差, verdict 汇总到达率
 # ============================================================
@@ -40,7 +45,9 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -172,11 +179,85 @@ def nav2_ready(env):
     return '/navigate_to_pose' in r.stdout
 
 
+# ---------- 证据留档（pane 留证 + no_start 定性） ----------
+
+_PIPED = set()   # (session, window, logdir) 已接 pipe-pane（幂等跳过）
+
+
+def capture_panes(session, logdir):
+    """launcher tmux 各窗控制台输出全程落盘 → logdir/<窗口>.log（pipe-pane 流式）。
+    幂等（已接跳过）；窗口未起跳过、下一轮补接；pane 死/收摊后流自然终止。
+    pipe-pane 只留「接上之后」的输出——preflight 每轮补接, boot 头几秒可能缺。
+    注意 -o: 已有 pipe 的 pane 不重复开（人侧手动 pipe 不被顶掉）。"""
+    logdir = Path(logdir)
+    r = subprocess.run(['tmux', 'list-windows', '-t', '=' + session,
+                        '-F', '#{window_name}'], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False          # session 不在（未 --boot / 人侧别名不同）——静默跳过
+    logdir.mkdir(parents=True, exist_ok=True)   # pipe 先于首行写入建目录
+    new = 0
+    for w in [x for x in r.stdout.splitlines() if x]:
+        key = (session, w, str(logdir))
+        if key in _PIPED:
+            continue
+        f = logdir / (re.sub(r'[^A-Za-z0-9_.-]+', '_', w) + '.log')
+        # stdbuf 行缓冲（cat 默认块缓冲, 证据要低延迟）; 窗名=launcher 显式 -n 命名稳定
+        p = subprocess.run(['tmux', 'pipe-pane', '-o',
+                            '-t', '%s:%s' % (session, w),
+                            'stdbuf -oL cat >> %s 2>&1' % shlex.quote(str(f))],
+                           capture_output=True)
+        if p.returncode == 0:
+            _PIPED.add(key)
+            new += 1
+    if new:
+        log('pane 留证 +%d 窗 → %s' % (new, logdir))
+    return True
+
+
+def bag_topic_msg_count(bagdir, topic):
+    """rosbag2 .db3 直查某 topic 消息数（零 ROS, sqlite3）。None=目录缺失/库坏。"""
+    if not bagdir:
+        return None
+    dbs = list(Path(bagdir).glob('*.db3'))
+    if not dbs:
+        return None
+    try:
+        con = sqlite3.connect(str(dbs[0]))
+        try:
+            n = con.execute(
+                'SELECT COUNT(*) FROM messages m JOIN topics t'
+                ' ON m.topic_id = t.id WHERE t.name = ?', (topic,)).fetchone()[0]
+        finally:
+            con.close()
+        return int(n)
+    except Exception as e:
+        log('bag 消息数查询失败 %s: %s' % (dbs[0], e))
+        return None
+
+
+def classify_no_start(leg):
+    """非到达腿自动定性 no_start（启动竞态）: bag 录包存活（GT>0 帧）且
+    全程零 /cmd_vel → leg['no_start']=True。11-30 A/B 三例签名固化进链
+    （goal 受理后 nav2 零令、原地蠕漂至超时）。录包死/库坏不定性——宁缺勿错。"""
+    if leg.get('status') not in ('TIMEOUT', 'ABORTED', 'FAILED'):
+        return
+    gt_n = bag_topic_msg_count(leg.get('bag'), '/mujoco/ground_truth')
+    cmd_n = bag_topic_msg_count(leg.get('bag'), '/cmd_vel')
+    if cmd_n == 0 and (gt_n or 0) > 0:
+        leg['no_start'] = True
+        log('  %s 定性 no_start（启动竞态）: 录包存活 GT=%d 帧而 /cmd_vel 全程 0 帧'
+            % (leg['name'], gt_n))
+    elif gt_n:
+        leg['cmd_vel_n'] = cmd_n   # 未定性仅记数, 供事后旁证
+
+
 # ---------- preflight ----------
 
-def preflight(env, max_load, boot_wait=False, need_nav2=True):
+def preflight(env, max_load, boot_wait=False, need_nav2=True, session=None,
+              logdir=None):
     """四门体检（load/TF/GT/nav2）。返回 (pass, detail)。
-    boot_wait=True 时轮询等栈就绪；need_nav2=False 供采图等无 nav2 场景。"""
+    boot_wait=True 时轮询等栈就绪；need_nav2=False 供采图等无 nav2 场景。
+    session+logdir 给了就顺路 pane 留证（轮询每轮补接, 幂等）。"""
     load1 = os.getloadavg()[0]
     if load1 >= max_load:
         return False, {'load1': load1, 'reason': 'load 1min %.1f ≥ %.0f（11-24 fastlio 饥饿教训，拒跑）' % (load1, max_load)}
@@ -184,6 +265,8 @@ def preflight(env, max_load, boot_wait=False, need_nav2=True):
 
     deadline = time.time() + (150 if boot_wait else 0)
     while True:
+        if session and logdir:
+            capture_panes(session, logdir)   # 窗未起也无妨, 轮询每轮补接
         clock = clock_now(env)
         body = tf_stamp_of(env, 'camera_init', 'body')
         gt = snap(env, Path('/tmp'), 'preflight_probe') if clock else None
@@ -279,6 +362,7 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     else:
         leg['warn'] = 'GT 快照缺失(start=%s end=%s)' % (gt0 is not None, gt1 is not None)
         log('LEG %s %s %.1fs （GT 快照缺失，无指标）' % (name, status, dur))
+    classify_no_start(leg)
     return leg
 
 
@@ -397,7 +481,9 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
             kill_session(fctx['session'])   # 上试次收摊（launcher 拒绝同名 session）
         boot_stack(fctx['ws'], fctx['session'], int(env['ROS_DOMAIN_ID']),
                    fctx['logpath'])
-        pf_pass, pf = preflight(env, fctx['max_load'], boot_wait=True)
+        pf_pass, pf = preflight(env, fctx['max_load'], boot_wait=True,
+                                session=fctx['session'],
+                                logdir=bagroot / 'logs' / tname)
         if not pf_pass:
             log('  试次 %s BOOTFAIL: %s' % (tname, pf.get('reason')))
             legs.append({'name': tname, 'status': 'BOOTFAIL', 'ok': False,
@@ -419,16 +505,19 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
     trials = [l for l in legs if not l['name'].endswith('_pos')]
     ok_n = sum(1 for l in trials if l.get('ok'))
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
+    no_start_n = sum(1 for l in trials if l.get('no_start'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
     verdict = {'leg': name, 'mode': 'fresh', 'start': None, 'start_src': 'spawn',
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
+               'no_start': no_start_n,
                'arrival_rate': round(ok_n / repeat, 2), 'boot_fails': boot_fails,
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': 0}
-    log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d) start_dev≤%s%s'
-        % (name, ok_n, repeat, timeout_n, boot_fails,
+    log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d no_start %d) '
+        'start_dev≤%s%s'
+        % (name, ok_n, repeat, timeout_n, boot_fails, no_start_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else ''))
     return legs, verdict
@@ -454,17 +543,20 @@ def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
     trials = [l for l in legs if not l['name'].endswith('_pos')]
     ok_n = sum(1 for l in trials if l.get('ok'))
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
+    no_start_n = sum(1 for l in trials if l.get('no_start'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
     verdict = {'leg': name, 'mode': 'walkback', 'start': list(start_pose),
                'start_src': start_src,
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
+               'no_start': no_start_n,
                'arrival_rate': round(ok_n / repeat, 2),
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': len(pos_legs)}
-    log('VERDICT %s: %d/%d arrived (timeout %d) start_dev≤%s%s pos_legs=%d'
-        % (name, ok_n, repeat, timeout_n,
+    log('VERDICT %s: %d/%d arrived (timeout %d no_start %d) start_dev≤%s%s '
+        'pos_legs=%d'
+        % (name, ok_n, repeat, timeout_n, no_start_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else '',
            len(pos_legs)))
@@ -542,10 +634,14 @@ def main():
     elif a.boot:
         proc = boot_stack(a.ws, a.session, domain, a.log)
         pf_pass, pf = preflight(env, a.max_load, boot_wait=True,
-                                need_nav2=(a.cmd != 'preflight'))
+                                need_nav2=(a.cmd != 'preflight'),
+                                session=a.session,
+                                logdir=bagroot / 'logs' / 'stack')
     else:
         pf_pass, pf = preflight(env, a.max_load,
-                                need_nav2=(a.cmd != 'preflight'))
+                                need_nav2=(a.cmd != 'preflight'),
+                                session=a.session,
+                                logdir=bagroot / 'logs' / 'stack')
 
     if not pf_pass:
         log('PREFLIGHT FAIL: %s' % pf.get('reason'))
@@ -601,7 +697,10 @@ def main():
     out_json = Path(a.json) if a.json else bagroot / 'results.json'
     write_results(out_json, {'cmd': a.cmd, 'domain': domain,
                              'session': a.session if a.boot else None,
-                             'bagroot': str(bagroot)}, pf, legs, verdict)
+                             'bagroot': str(bagroot),
+                             'pane_logs': str(bagroot / 'logs')
+                             if (bagroot / 'logs').is_dir() else None},
+                  pf, legs, verdict)
     log('results → %s' % out_json)
     if a.boot and a.kill_session:
         kill_session(a.session)

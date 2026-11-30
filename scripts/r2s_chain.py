@@ -15,6 +15,9 @@
 #   python3 r2s_chain.py goals '[{"name":"D","x":1.0,"y":2.0,"yaw_deg":90}]'
 #   python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8
 #                                    # 同点独立试次×8（腿间自动走回起点, A/B 用）
+#   python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8 --fresh --boot
+#                                    # 逐试次重启栈: spawn 即起点零偏差, 试次间零耦合
+#                                    # （走回模式会串累积: 11-30 smoke 实锤试次2定位劣化）
 #
 # ── agent 用法（同一条路，多三个机器接口）──
 #   python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/out.json
@@ -382,6 +385,55 @@ def ensure_at_start(env, bagroot, start_pose, tag, goal_timeout):
     return pos   # None/失败腿都由调用方记 start_dev 缺失, 不阻断试次
 
 
+def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
+    """--fresh: 每试次重启栈 → spawn 即起点, 试次间零耦合。
+    走回模式的教训（11-30 smoke）: 试次1 后定位劣化（costmap out of bounds）
+    会污染试次2+, fresh 模式每试次全新 fastlio/ICP/成本图, A/B 隔离更干净。"""
+    name, x, y, yaw = spec
+    legs, ref_start, boot_fails = [], None, 0
+    for i in range(1, repeat + 1):
+        tname = name if i == 1 else '%s_r%d' % (name, i)
+        if i > 1:
+            kill_session(fctx['session'])   # 上试次收摊（launcher 拒绝同名 session）
+        boot_stack(fctx['ws'], fctx['session'], int(env['ROS_DOMAIN_ID']),
+                   fctx['logpath'])
+        pf_pass, pf = preflight(env, fctx['max_load'], boot_wait=True)
+        if not pf_pass:
+            log('  试次 %s BOOTFAIL: %s' % (tname, pf.get('reason')))
+            legs.append({'name': tname, 'status': 'BOOTFAIL', 'ok': False,
+                         'preflight': pf})
+            boot_fails += 1
+            kill_session(fctx['session'])
+            continue
+        leg = run_leg(env, bagroot, tname, x, y, yaw, goal_timeout)
+        if leg.get('start_pos'):
+            if ref_start is None:
+                ref_start = leg['start_pos']
+                leg['start_dev_m'] = 0.0   # 试次 1 即参考, 计 0 使 missing 只数真 GT 缺失
+            else:
+                leg['start_dev_m'] = round(math.hypot(
+                    ref_start[0] - leg['start_pos'][0],
+                    ref_start[1] - leg['start_pos'][1]), 2)
+        legs.append(leg)
+    kill_session(fctx['session'])   # 末试次收摊（bootfail 路径已收, 幂等）
+    trials = [l for l in legs if not l['name'].endswith('_pos')]
+    ok_n = sum(1 for l in trials if l.get('ok'))
+    timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
+    devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
+    dev_missing = len(trials) - len(devs)
+    dev_max = round(max(devs), 2) if devs else None
+    verdict = {'leg': name, 'mode': 'fresh', 'start': None, 'start_src': 'spawn',
+               'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
+               'arrival_rate': round(ok_n / repeat, 2), 'boot_fails': boot_fails,
+               'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
+               'pos_legs': 0}
+    log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d) start_dev≤%s%s'
+        % (name, ok_n, repeat, timeout_n, boot_fails,
+           ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
+           (' (GT缺失%d)' % dev_missing) if dev_missing else ''))
+    return legs, verdict
+
+
 def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
     """单腿 spec × repeat 独立试次 → (legs, verdict)。腿间走回起点。"""
     name, x, y, yaw = spec
@@ -405,7 +457,8 @@ def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
-    verdict = {'leg': name, 'start': list(start_pose), 'start_src': start_src,
+    verdict = {'leg': name, 'mode': 'walkback', 'start': list(start_pose),
+               'start_src': start_src,
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
                'arrival_rate': round(ok_n / repeat, 2),
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
@@ -428,6 +481,7 @@ def main():
                '  人:  python3 r2s_chain.py preflight && python3 r2s_chain.py pass2\n'
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180\n'
                '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8\n'
+               '  人:  python3 r2s_chain.py leg A --x -3.22 --y 3.24 --yaw 180 --repeat 8 --fresh --boot\n'
                '  agent: python3 r2s_chain.py pass2 --boot --kill-session --json /tmp/o.json\n'
                '退出码: 0=全绿 2=preflight 拒跑 3=有腿失败')
     ap.add_argument('cmd', choices=['preflight', 'leg', 'pass1', 'pass2', 'goals'])
@@ -449,6 +503,8 @@ def main():
     ap.add_argument('--start', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
                     default=None,
                     help='试次起点(度)（默认自动采集当前 GT; 走回该点用 run_leg）')
+    ap.add_argument('--fresh', action='store_true',
+                    help='每试次重启栈（需 --boot）: spawn 即起点, 试次间零耦合')
     ap.add_argument('--log', default=DEFAULT_LOG)
     a = ap.parse_args()
     # session 解析: CLI > env(navsim env 隔离契约) > 人手默认; 仅 --boot 真正消费
@@ -465,6 +521,12 @@ def main():
                  '  手动: export ROS_DOMAIN_ID=44 或加 --domain 44')
     if domain == 0:
         log('⚠️  --domain 0 显式指定：这是人类默认域，AI 永不占（人自担）')
+    if a.fresh and not a.boot:
+        sys.exit('[FATAL] --fresh 需要 --boot（逐试次重启栈没有 boot 权限无从谈起）')
+    if a.fresh and a.start:
+        sys.exit('[FATAL] --fresh 与 --start 互斥：fresh 模式起点=spawn（init_pos）')
+    if a.repeat < 1:
+        sys.exit('[FATAL] --repeat 必须 ≥1')
 
     env = build_env(a.ws)
     env['ROS_DOMAIN_ID'] = str(domain)
@@ -474,7 +536,10 @@ def main():
     bagroot.mkdir(parents=True, exist_ok=True)
 
     proc = None
-    if a.boot:
+    pf_pass, pf = True, {'skipped': 'fresh 模式 preflight 逐试次做'}
+    if a.fresh:
+        pass                       # 每试次自己 boot+preflight（run_repeat_fresh）
+    elif a.boot:
         proc = boot_stack(a.ws, a.session, domain, a.log)
         pf_pass, pf = preflight(env, a.max_load, boot_wait=True,
                                 need_nav2=(a.cmd != 'preflight'))
@@ -490,7 +555,8 @@ def main():
         if proc is not None:
             log('boot 后体检不过: tmux session %s 保留（pane 证据勿焚, 排查后手动收摊）' % a.session)
         sys.exit(2)
-    log('PREFLIGHT PASS: %s' % pf)
+    if not a.fresh:
+        log('PREFLIGHT PASS: %s' % pf)
 
     if a.cmd == 'preflight':
         sys.exit(0)
@@ -512,7 +578,14 @@ def main():
             sys.exit('[FATAL] goals JSON 解析失败: %s' % e)
     log('计划 %d 腿: %s' % (len(legs_spec), [s[0] for s in legs_spec]))
 
-    if a.repeat > 1 or a.start:
+    if a.fresh:
+        if len(legs_spec) > 1:
+            sys.exit('[FATAL] --fresh 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
+        legs, verdict = run_repeat_fresh(
+            env, bagroot, legs_spec[0], a.goal_timeout, max(a.repeat, 1),
+            {'ws': a.ws, 'session': a.session, 'logpath': a.log,
+             'max_load': a.max_load})
+    elif a.repeat > 1 or a.start:
         if len(legs_spec) > 1:
             sys.exit('[FATAL] --repeat/--start 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
         legs, verdict = run_repeat(env, bagroot, legs_spec[0], a.goal_timeout,

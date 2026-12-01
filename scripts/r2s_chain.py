@@ -36,9 +36,14 @@
 #   - 全程结束自动 stand_mode（walk 零令蠕漂教训）
 #   - pane 留证: launcher tmux 各窗控制台输出 pipe-pane 全程落盘
 #     <bagroot>/logs/<试次>/<窗口>.log（11-30 教训: TIMEOUT 后 kill_session
-#     焚掉 nav2 pane, no-start 根因只剩 bag 旁证; 无条件全抓, 不做失败预判）
-#   - 非到达腿自动定性 no_start（启动竞态）: 录包存活且全程零 /cmd_vel
-#     → leg.no_start=true, verdict 计数（11-30 A/B 三例签名固化进链）
+#     焚掉 nav2 pane, no-start 根因只剩 bag 旁证; 无条件全抓, 不做失败预判）;
+#     收摊 kill 前 capture-pane 全窗扫尾——pipe 只留接上之后的输出, boot 头
+#     几秒（早期崩溃栈/首条 mode 事件）在 scrollback 里, 12-01 A_r3 aimrt
+#     0 行无法定「死 vs 聋」之痛（12-01 教训）
+#   - 非到达腿链上定性两族（宁缺勿错, 签名外不定性只记帧数）:
+#     no_start（启动竞态, 11-30 A/B 三例）=录包存活且全程零 /cmd_vel;
+#     no_exec（mode-miss, 12-01 A_r3）=cmd 全程在流而 GT 零位移（小脑
+#     未收 walk_mode 零执行）→ leg.no_start/no_exec=true, verdict 计数
 #   - goal 发送默认走内置 goalclient（send 响应看门狗, 11-30 no-start 定谳修法）:
 #     send 后 --send-timeout(15s) 无 Goal accepted → 重发 ×--max-attempts(3);
 #     受理后 --cmd-watchdog(20s) 无 /cmd_vel 活动样本 → 取消重发; 总预算
@@ -70,6 +75,11 @@ TF_LAG_GATE = 2.0        # 闸：>2s 拒跑
 GOAL_TIMEOUT = 200
 # goalclient（send 响应看门狗）默认参数 — main() 按命令行覆写（11-30 no-start 修法）
 GOAL_CLIENT_CFG = {'send_timeout': 15.0, 'cmd_watchdog': 20.0, 'max_attempts': 3}
+# no_exec（mode-miss）链上定性闸门 — 12-01 A_r3 签名: /cmd_vel ≈20Hz×200s≈3900 帧
+# 全程在流而 GT path 0.00m; 闸门留裕度防误标（真导航失败 GT path 会长大）
+NO_EXEC_CMD_MIN = 1000    # /cmd_vel 帧 >1000 = 命令全程在流
+NO_EXEC_PATH_MAX = 0.3    # GT 位移 <0.3m = 机体没动（no_start 蠕漂族 GT 也 ≤0.13m,
+                          # 但其 cmd=0 先入 no_start 分支, 两族不重叠）
 
 TOPICS = ['/mujoco/ground_truth', '/cmd_vel', '/cmd_vel_limiter', '/Odometry', '/tf']
 
@@ -204,7 +214,9 @@ def nav2_ready(env):
 
 # ---------- 证据留档（pane 留证 + no_start 定性） ----------
 
-_PIPED = set()   # (session, window, logdir) 已接 pipe-pane（幂等跳过）
+_PIPED = set()          # (session, window, logdir) 已接 pipe-pane（幂等跳过）
+_PIPED_LATEST = {}      # (session, window) → logdir：同名 session 重启（fresh）后
+                        # 指向最新接管点——收摊扫尾按它落文件
 
 
 def capture_panes(session, logdir):
@@ -231,10 +243,40 @@ def capture_panes(session, logdir):
                            capture_output=True)
         if p.returncode == 0:
             _PIPED.add(key)
+            _PIPED_LATEST[(session, w)] = str(logdir)
             new += 1
     if new:
         log('pane 留证 +%d 窗 → %s' % (new, logdir))
     return True
+
+
+def capture_panes_final(session):
+    """收摊 kill 前 capture-pane 全窗扫尾: 把 scrollback 整段倒进各窗留证文件。
+    pipe-pane 只留接上之后的输出, boot 头几秒（早期崩溃栈/首条 mode 事件）还
+    留在 tmux scrollback 里——12-01 A_r3 aimrt 0 行无法定「死 vs 聋」即此洞。
+    按 _PIPED_LATEST 落回各窗自己的留证文件, 追加+标记行（与 pipe 流重叠无害,
+    文件内一段式读全）。从未留证过的窗跳过（不凭空造文件）。"""
+    r = subprocess.run(['tmux', 'list-windows', '-t', '=' + session,
+                        '-F', '#{window_name}'], capture_output=True, text=True)
+    if r.returncode != 0:
+        return
+    n = 0
+    for w in [x for x in r.stdout.splitlines() if x]:
+        logdir = _PIPED_LATEST.get((session, w))
+        if not logdir:
+            continue
+        p = subprocess.run(['tmux', 'capture-pane', '-p', '-S', '-100000',
+                            '-t', '%s:%s' % (session, w)],
+                           capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout:
+            continue
+        f = Path(logdir) / (re.sub(r'[^A-Za-z0-9_.-]+', '_', w) + '.log')
+        with f.open('a') as fh:
+            fh.write('\n---- capture-pane 扫尾 (scrollback 全量, 补 boot 头) ----\n')
+            fh.write(p.stdout)
+        n += 1
+    if n:
+        log('pane 扫尾 +%d 窗（scrollback 全量, 补 boot 头）' % n)
 
 
 def bag_topic_msg_count(bagdir, topic):
@@ -258,10 +300,13 @@ def bag_topic_msg_count(bagdir, topic):
         return None
 
 
-def classify_no_start(leg):
-    """非到达腿自动定性 no_start（启动竞态）: bag 录包存活（GT>0 帧）且
-    全程零 /cmd_vel → leg['no_start']=True。11-30 A/B 三例签名固化进链
-    （goal 受理后 nav2 零令、原地蠕漂至超时）。录包死/库坏不定性——宁缺勿错。"""
+def classify_failure_family(leg):
+    """非到达腿链上自动定性（宁缺勿错, 录包死/库坏/签名外不定性——只记帧数旁证）:
+    - no_start（启动竞态, 11-30 A/B 三例签名）: 录包存活（GT>0 帧）且全程零
+      /cmd_vel → goal 受理后 nav2 零令, 原地蠕漂至超时。
+    - no_exec（mode-miss, 12-01 A_r3 签名）: 录包存活 + /cmd_vel 帧
+      >NO_EXEC_CMD_MIN（命令全程在流）+ GT path<NO_EXEC_PATH_MAX（机体零位移）
+      → 命令有令而小脑未收 walk_mode 零执行（cmd_vel_limiter 帧数一并留证）。"""
     if leg.get('status') not in ('TIMEOUT', 'ABORTED', 'FAILED'):
         return
     gt_n = bag_topic_msg_count(leg.get('bag'), '/mujoco/ground_truth')
@@ -270,6 +315,16 @@ def classify_no_start(leg):
         leg['no_start'] = True
         log('  %s 定性 no_start（启动竞态）: 录包存活 GT=%d 帧而 /cmd_vel 全程 0 帧'
             % (leg['name'], gt_n))
+    elif ((gt_n or 0) > 0 and (cmd_n or 0) > NO_EXEC_CMD_MIN
+          and leg.get('path_m') is not None
+          and leg['path_m'] < NO_EXEC_PATH_MAX):
+        lim_n = bag_topic_msg_count(leg.get('bag'), '/cmd_vel_limiter')
+        leg.update(no_exec=True, cmd_vel_n=cmd_n)
+        if lim_n is not None:
+            leg['cmd_limiter_n'] = lim_n
+        log('  %s 定性 no_exec（mode-miss）: 录包存活 GT=%d 帧、/cmd_vel %d 帧'
+            '全程在流而 GT path %.2fm（命令有令机体零执行）'
+            % (leg['name'], gt_n, cmd_n, leg['path_m']))
     elif gt_n:
         leg['cmd_vel_n'] = cmd_n   # 未定性仅记数, 供事后旁证
 
@@ -545,7 +600,7 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     else:
         leg['warn'] = 'GT 快照缺失(start=%s end=%s)' % (gt0 is not None, gt1 is not None)
         log('LEG %s %s %.1fs （GT 快照缺失，无指标）' % (name, status, dur))
-    classify_no_start(leg)
+    classify_failure_family(leg)
     return leg
 
 
@@ -661,6 +716,7 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
     for i in range(1, repeat + 1):
         tname = name if i == 1 else '%s_r%d' % (name, i)
         if i > 1:
+            capture_panes_final(fctx['session'])   # 上试次收摊前补 boot 头证据
             kill_session(fctx['session'])   # 上试次收摊（launcher 拒绝同名 session）
         boot_stack(fctx['ws'], fctx['session'], int(env['ROS_DOMAIN_ID']),
                    fctx['logpath'])
@@ -672,6 +728,7 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
             legs.append({'name': tname, 'status': 'BOOTFAIL', 'ok': False,
                          'preflight': pf})
             boot_fails += 1
+            capture_panes_final(fctx['session'])   # BOOTFAIL 早期崩溃现场就在头几秒
             kill_session(fctx['session'])
             continue
         leg = run_leg(env, bagroot, tname, x, y, yaw, goal_timeout)
@@ -684,23 +741,25 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
                     ref_start[0] - leg['start_pos'][0],
                     ref_start[1] - leg['start_pos'][1]), 2)
         legs.append(leg)
+    capture_panes_final(fctx['session'])   # 末试次收摊前补 boot 头证据
     kill_session(fctx['session'])   # 末试次收摊（bootfail 路径已收, 幂等）
     trials = [l for l in legs if not l['name'].endswith('_pos')]
     ok_n = sum(1 for l in trials if l.get('ok'))
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
     no_start_n = sum(1 for l in trials if l.get('no_start'))
+    no_exec_n = sum(1 for l in trials if l.get('no_exec'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
     verdict = {'leg': name, 'mode': 'fresh', 'start': None, 'start_src': 'spawn',
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
-               'no_start': no_start_n,
+               'no_start': no_start_n, 'no_exec': no_exec_n,
                'arrival_rate': round(ok_n / repeat, 2), 'boot_fails': boot_fails,
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': 0}
-    log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d no_start %d) '
-        'start_dev≤%s%s'
-        % (name, ok_n, repeat, timeout_n, boot_fails, no_start_n,
+    log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d no_start %d '
+        'no_exec %d) start_dev≤%s%s'
+        % (name, ok_n, repeat, timeout_n, boot_fails, no_start_n, no_exec_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else ''))
     return legs, verdict
@@ -727,19 +786,20 @@ def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
     ok_n = sum(1 for l in trials if l.get('ok'))
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
     no_start_n = sum(1 for l in trials if l.get('no_start'))
+    no_exec_n = sum(1 for l in trials if l.get('no_exec'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
     verdict = {'leg': name, 'mode': 'walkback', 'start': list(start_pose),
                'start_src': start_src,
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
-               'no_start': no_start_n,
+               'no_start': no_start_n, 'no_exec': no_exec_n,
                'arrival_rate': round(ok_n / repeat, 2),
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': len(pos_legs)}
-    log('VERDICT %s: %d/%d arrived (timeout %d no_start %d) start_dev≤%s%s '
-        'pos_legs=%d'
-        % (name, ok_n, repeat, timeout_n, no_start_n,
+    log('VERDICT %s: %d/%d arrived (timeout %d no_start %d no_exec %d) '
+        'start_dev≤%s%s pos_legs=%d'
+        % (name, ok_n, repeat, timeout_n, no_start_n, no_exec_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else '',
            len(pos_legs)))
@@ -906,6 +966,7 @@ def main():
                   pf, legs, verdict)
     log('results → %s' % out_json)
     if a.boot and a.kill_session:
+        capture_panes_final(a.session)   # 收摊前补 boot 头证据（--boot 才自有 session）
         kill_session(a.session)
     ok_n = sum(1 for l in legs if l.get('ok'))
     sys.exit(0 if ok_n == len(legs) else 3)

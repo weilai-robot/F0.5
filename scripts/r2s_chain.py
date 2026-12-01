@@ -749,9 +749,10 @@ def print_table(legs):
     print('\n%-4s %-14s %-9s %6s %6s %7s %4s %7s' %
           ('leg', 'goal', 'status', 'dur', 'err', 'yawresid', 'col', 'path'))
     for l in legs:
-        g = l['goal']
+        g = l.get('goal') or {}   # BOOTFAIL 腿无 goal（12-01 表格 KeyError 崩溃教训）
         print('%-4s (%5.2f,%5.2f) %-9s %5.1fs %5.2fm %6.1f° %4d %6.2fm' %
-              (l['name'], g['x'], g['y'], l['status'], l.get('dur_s', 0),
+              (l['name'], g.get('x', float('nan')), g.get('y', float('nan')),
+               l['status'], l.get('dur_s', 0),
                l.get('err_m', float('nan')), l.get('yaw_resid_deg', float('nan')),
                l.get('col', -1), l.get('path_m', float('nan'))))
 
@@ -1058,7 +1059,6 @@ def main():
 
     stand_down(env)
     snap(env, bagroot, 'final')
-    print_table(legs)
     out_json = Path(a.json) if a.json else bagroot / 'results.json'
     write_results(out_json, {'cmd': a.cmd, 'domain': domain,
                              'session': a.session if a.boot else None,
@@ -1066,7 +1066,8 @@ def main():
                              'pane_logs': str(bagroot / 'logs')
                              if (bagroot / 'logs').is_dir() else None},
                   pf, legs, verdict)
-    log('results → %s' % out_json)
+    log('results → %s' % out_json)   # 取证先落盘再印表（表格崩不吞结果）
+    print_table(legs)
     if a.boot and a.kill_session:
         capture_panes_final(a.session)   # 收摊前补 boot 头证据（--boot 才自有 session）
         kill_session(a.session)

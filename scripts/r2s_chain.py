@@ -312,12 +312,13 @@ def bag_topic_msg_count(bagdir, topic):
 
 def classify_failure_family(leg):
     """非到达腿链上自动定性（宁缺勿错, 录包死/库坏/签名外不定性——只记帧数旁证）:
+    闸门含 NO_ACCEPT（goalclient attempts 耗尽, 12-01 A_r5 曾绕过致 verdict 漏计）。
     - no_start（启动竞态, 11-30 A/B 三例签名）: 录包存活（GT>0 帧）且全程零
       /cmd_vel → goal 受理后 nav2 零令, 原地蠕漂至超时。
     - no_exec（mode-miss, 12-01 A_r3 签名）: 录包存活 + /cmd_vel 帧
       >NO_EXEC_CMD_MIN（命令全程在流）+ GT path<NO_EXEC_PATH_MAX（机体零位移）
       → 命令有令而小脑未收 walk_mode 零执行（cmd_vel_limiter 帧数一并留证）。"""
-    if leg.get('status') not in ('TIMEOUT', 'ABORTED', 'FAILED'):
+    if leg.get('status') not in ('TIMEOUT', 'ABORTED', 'FAILED', 'NO_ACCEPT'):
         return
     gt_n = bag_topic_msg_count(leg.get('bag'), '/mujoco/ground_truth')
     cmd_n = bag_topic_msg_count(leg.get('bag'), '/cmd_vel')

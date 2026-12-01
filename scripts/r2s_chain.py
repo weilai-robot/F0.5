@@ -230,11 +230,14 @@ def nav2_ready(env):
 
 def map_ready(env):
     """/map 已发布? map_server=transient_local latched, 晚订者也能收到保留消息;
-    6s 收不到=没发布。--field metadata 只取头部（整图 data 太大）。
-    坑（12-01 探针误杀定谳）: Humble CLI 只给 --qos-durability 不够——latched
-    消息收不到（/tf_static 同症状）, 必须连 --qos-reliability reliable 一起显式给。"""
+    6s 收不到=没发布。--no-arr 省整图 data 数组（header+info 照印, resolution 在 info）。
+    坑（12-01 探针误杀 4/4 两连定谳）: ① Humble CLI 只给 --qos-durability 不够
+    ——latched 消息收不到（/tf_static 同症状）, 必须连 --qos-reliability reliable
+    一起显式给; ② --field metadata 是无效字段——OccupancyGrid 只有 header/info/data
+    （尺寸在 info）, 消息一到就 AttributeError 空 stdout, 单修① 照样 4/4 误杀。
+    命令形态=12-01 健康调试栈活体实测秒收版, 勿再引入未实测变体。"""
     r = sh(env, ['timeout', str(MAP_ECHO_TIMEOUT), 'ros2', 'topic', 'echo',
-                 '/map', '--once', '--field', 'metadata',
+                 '/map', '--once', '--no-arr',
                  '--qos-reliability', 'reliable',
                  '--qos-durability', 'transient_local'],
            timeout=MAP_ECHO_TIMEOUT + 3)

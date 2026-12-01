@@ -230,9 +230,12 @@ def nav2_ready(env):
 
 def map_ready(env):
     """/map 已发布? map_server=transient_local latched, 晚订者也能收到保留消息;
-    6s 收不到=没发布。--field metadata 只取头部（整图 data 太大）。"""
+    6s 收不到=没发布。--field metadata 只取头部（整图 data 太大）。
+    坑（12-01 探针误杀定谳）: Humble CLI 只给 --qos-durability 不够——latched
+    消息收不到（/tf_static 同症状）, 必须连 --qos-reliability reliable 一起显式给。"""
     r = sh(env, ['timeout', str(MAP_ECHO_TIMEOUT), 'ros2', 'topic', 'echo',
                  '/map', '--once', '--field', 'metadata',
+                 '--qos-reliability', 'reliable',
                  '--qos-durability', 'transient_local'],
            timeout=MAP_ECHO_TIMEOUT + 3)
     return 'resolution' in r.stdout

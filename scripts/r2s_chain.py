@@ -49,6 +49,12 @@
 #     受理后 --cmd-watchdog(20s) 无 /cmd_vel 活动样本 → 取消重发; 总预算
 #     goal-timeout 不变。状态经 R2S_GOALCLIENT json 终行回报, attempts/
 #     send_lag_s/first_cmd_delay_s 落 results.json; 客户端崩溃自动回退 legacy CLI
+#   - no_exec（聋）救援 ③（12-01 定谳聋非死）: 受理后首个活跃 cmd 计时满
+#     rescue_window(6s) 而 GT 位移 <rescue_gt_drift(0.15m) → 单发重发一次
+#     walk_mode burst（幂等状态事件; 34 腿实测健康腿 2.0s 内必过 0.15m,
+#     6s=3× 裕度）; 武装窗 accept+30s 内才待命（不碰行走中段）。
+#     rescued=true 落 json/verdict; 救活=SUCCEEDED+rescued, 救不活=TIMEOUT+
+#     rescued（聋=永久卡死, 即 ④ 根因证据）; --no-rescue 关闭（攒原生态样本）
 #   - --repeat 试次间自动走回 --start 起点（sim 无 teleport API 的诚实替代）；
 #     每试次记 start_dev_m 落点起点偏差, verdict 汇总到达率
 # ============================================================
@@ -73,8 +79,12 @@ MAX_LOAD = 20.0          # 81 40 核机门槛（11-24 教训）
 TF_LAG_GREEN = 0.5       # 绿：stamp 与 clock 差 ≤0.5s
 TF_LAG_GATE = 2.0        # 闸：>2s 拒跑
 GOAL_TIMEOUT = 200
-# goalclient（send 响应看门狗）默认参数 — main() 按命令行覆写（11-30 no-start 修法）
-GOAL_CLIENT_CFG = {'send_timeout': 15.0, 'cmd_watchdog': 20.0, 'max_attempts': 3}
+# goalclient（send 响应看门狗 + no_exec 救援）默认参数 — main() 按命令行覆写
+# rescue_*: 健康腿 34 试次实测受理后 2.0s 内 GT 位移必过 0.15m → window 6s
+# =3× 裕度; 武装窗 30s 限定起步侧（no_exec=起步家族, 不碰行走中段）
+GOAL_CLIENT_CFG = {'send_timeout': 15.0, 'cmd_watchdog': 20.0, 'max_attempts': 3,
+                   'rescue_window': 6.0, 'rescue_gt_drift': 0.15,
+                   'rescue_armed': 30.0, 'no_rescue': False}
 # no_exec（mode-miss）链上定性闸门 — 12-01 A_r3 签名: /cmd_vel ≈20Hz×200s≈3900 帧
 # 全程在流而 GT path 0.00m; 闸门留裕度防误标（真导航失败 GT path 会长大）
 NO_EXEC_CMD_MIN = 1000    # /cmd_vel 帧 >1000 = 命令全程在流
@@ -394,6 +404,8 @@ def goalclient_cmd(env, x, y, yaw_deg, goal_timeout):
             '--send-timeout', str(cfg['send_timeout']),
             '--cmd-watchdog', str(cfg['cmd_watchdog']),
             '--max-attempts', str(cfg['max_attempts'])]
+    if cfg.get('no_rescue'):
+        argv.append('--no-rescue')
     try:
         r = subprocess.run(argv, env=env, capture_output=True, text=True,
                            timeout=goal_timeout + 60)
@@ -416,6 +428,9 @@ def goalclient_main(a):
         响应即使让 BT 开跑, 重发的 goal 也会被 nav2 抢占语义接住, 无害）
       - 受理后 cmd_watchdog 秒无 /cmd_vel 活动样本（|v|>0.05, 同指纹口径）
         → 取消重发（兜底其余冷启动形态）
+      - no_exec（聋）救援 ③: 受理后首个活跃 cmd 计时满 rescue_window 秒而
+        GT 位移 <rescue_gt_drift → 单发重发一次 walk_mode burst（幂等;
+        武装窗 accept_t+rescue_armed 内才待命）; rescued/rescue_at_s 落 json
       - 总预算 goal_timeout 秒（自首次 send 起算）
     终局打一行 R2S_GOALCLIENT {json}（status/attempts/send_lag_s/
     first_cmd_delay_s/cmd_samples）→ status_from_output 解析 + results.json 取证。
@@ -425,6 +440,7 @@ def goalclient_main(a):
     from rclpy.action import ActionClient
     from nav2_msgs.action import NavigateToPose
     from geometry_msgs.msg import PoseStamped, Twist
+    from std_msgs.msg import Float64MultiArray
 
     STATUS_MAP = {4: 'SUCCEEDED', 5: 'ABORTED', 6: 'CANCELED'}  # GoalStatus 枚举值
     yaw = math.radians(a.yaw or 0.0)
@@ -437,8 +453,11 @@ def goalclient_main(a):
     goal.pose.pose.orientation.w = math.cos(yaw / 2)
 
     info = {'status': 'NO_ACCEPT', 'attempts': 0, 'send_lag_s': None,
-            'first_cmd_delay_s': None, 'cmd_samples': 0}
-    cmd = {'total': 0, 'active': 0, 'first_delay': None, 'accept_t': None}
+            'first_cmd_delay_s': None, 'cmd_samples': 0,
+            'rescued': False, 'rescue_at_s': None, 'rescue_gt_drift_m': None}
+    cmd = {'total': 0, 'active': 0, 'first_delay': None, 'accept_t': None,
+           'first_t': None, 'gt_path0': None}
+    gt = {'last_path': None}
 
     def on_cmd(m):
         if abs(m.linear.x) > 0.05 or abs(m.angular.z) > 0.05:   # 同指纹口径
@@ -446,10 +465,18 @@ def goalclient_main(a):
             cmd['active'] += 1
             if cmd['first_delay'] is None and cmd['accept_t'] is not None:
                 cmd['first_delay'] = time.monotonic() - cmd['accept_t']
+                cmd['first_t'] = time.monotonic()   # 救援计时基准=首个活跃 cmd
+                cmd['gt_path0'] = gt['last_path']   # 位移闸门基准（订阅流新鲜值）
+
+    def on_gt(m):
+        d = m.data
+        if len(d) >= 10:   # [simt,x,y,z,roll,pitch,yaw,rtf,col,dist] 同 snap 口径
+            gt['last_path'] = d[9]
 
     rclpy.init()
     node = rclpy.create_node('r2s_goalclient_%d' % os.getpid())
     node.create_subscription(Twist, '/cmd_vel', on_cmd, 10)
+    node.create_subscription(Float64MultiArray, '/mujoco/ground_truth', on_gt, 10)
     client = ActionClient(node, NavigateToPose, '/navigate_to_pose')
 
     def cancel(gh):
@@ -458,6 +485,37 @@ def goalclient_main(a):
             rclpy.spin_until_future_complete(node, cf, timeout_sec=5.0)
         except Exception:
             pass
+
+    def maybe_rescue():
+        """no_exec（聋）救援 ③: cmd 在流而机体 GT 零位移 → 单发重发 walk_mode。
+        三重门（宁缺勿错）: 首个活跃 cmd 起 ≥rescue_window、GT 位移
+        <rescue_gt_drift、武装窗 accept_t+rescue_armed 内; 单发守卫。
+        救活→SUCCEEDED+rescued; 救不活→照旧 TIMEOUT+rescued（聋=永久卡死,
+        ④ 根因证据）。no_start 族 cmd=0 → first_t 恒空, 永不触发（结构免疫,
+        非靠 0.15m 闸门）。GT 口径同 run_leg（dist=索引 9, 无蠕漂污染）。"""
+        if (a.no_rescue or info['rescued'] or cmd['first_t'] is None
+                or gt['last_path'] is None or cmd['gt_path0'] is None):
+            return
+        now = time.monotonic()
+        if (now - cmd['first_t'] < GOAL_CLIENT_CFG['rescue_window']
+                or now > cmd['accept_t'] + GOAL_CLIENT_CFG['rescue_armed']):
+            return
+        drift = gt['last_path'] - cmd['gt_path0']
+        if drift >= GOAL_CLIENT_CFG['rescue_gt_drift']:
+            return
+        info['rescued'] = True
+        info['rescue_at_s'] = round(now - cmd['accept_t'], 1)
+        info['rescue_gt_drift_m'] = round(drift, 3)
+        log('goalclient: cmd 在流 %.0fs 而 GT 位移仅 %.3fm < %.2fm'
+            '（no_exec 聋疑似）→ 单发重发 walk_mode'
+            % (now - cmd['first_t'], drift, GOAL_CLIENT_CFG['rescue_gt_drift']))
+        # 非阻塞子进程自限 2.5s（控制端 1s 节流, 发 2.5s 保险）; 输出走 DEVNULL
+        # 不污染 R2S_GOALCLIENT 解析流; start_new_session 独立进程组
+        subprocess.Popen(
+            ['timeout', '2.5', 'ros2', 'topic', 'pub', '-r', '5',
+             '/walk_mode', 'std_msgs/msg/Float32', 'data: 0.0'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
 
     try:
         if not client.wait_for_server(timeout_sec=10.0):
@@ -500,6 +558,7 @@ def goalclient_main(a):
                 continue
             while not res_fut.done() and time.monotonic() < total_deadline:
                 rclpy.spin_once(node, timeout_sec=0.5)
+                maybe_rescue()
             if res_fut.done():
                 st = int(res_fut.result().status)
                 info['status'] = STATUS_MAP.get(st, 'UNKNOWN(%d)' % st)
@@ -585,7 +644,9 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
            'dur_s': round(dur, 1), 'bag': str(bag)}
     gc = goalclient_json(out)
     if gc:
-        leg['goalclient'] = gc   # attempts/send_lag_s/first_cmd_delay_s 取证落盘
+        leg['goalclient'] = gc   # attempts/send_lag_s/first_cmd_delay_s/rescued 取证落盘
+        if gc.get('rescued'):
+            leg['rescued'] = True   # ③ 救援已触发（救活与否看 status）
     if gt0 and gt1:
         err = math.hypot(x - gt1[1], y - gt1[2])
         leg.update(start_pos=[round(gt0[1], 3), round(gt0[2], 3)],
@@ -748,18 +809,21 @@ def run_repeat_fresh(env, bagroot, spec, goal_timeout, repeat, fctx):
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
     no_start_n = sum(1 for l in trials if l.get('no_start'))
     no_exec_n = sum(1 for l in trials if l.get('no_exec'))
+    rescued_n = sum(1 for l in trials if l.get('rescued'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
     verdict = {'leg': name, 'mode': 'fresh', 'start': None, 'start_src': 'spawn',
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
                'no_start': no_start_n, 'no_exec': no_exec_n,
+               'rescued': rescued_n,
                'arrival_rate': round(ok_n / repeat, 2), 'boot_fails': boot_fails,
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': 0}
     log('VERDICT %s(fresh): %d/%d arrived (timeout %d bootfail %d no_start %d '
-        'no_exec %d) start_dev≤%s%s'
+        'no_exec %d rescued %d) start_dev≤%s%s'
         % (name, ok_n, repeat, timeout_n, boot_fails, no_start_n, no_exec_n,
+           rescued_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else ''))
     return legs, verdict
@@ -787,6 +851,7 @@ def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
     timeout_n = sum(1 for l in trials if 'TIMEOUT' in l.get('status', ''))
     no_start_n = sum(1 for l in trials if l.get('no_start'))
     no_exec_n = sum(1 for l in trials if l.get('no_exec'))
+    rescued_n = sum(1 for l in trials if l.get('rescued'))
     devs = [l['start_dev_m'] for l in trials if 'start_dev_m' in l]
     dev_missing = len(trials) - len(devs)
     dev_max = round(max(devs), 2) if devs else None
@@ -794,12 +859,13 @@ def run_repeat(env, bagroot, spec, goal_timeout, repeat, start):
                'start_src': start_src,
                'n': repeat, 'ok': ok_n, 'timeout': timeout_n,
                'no_start': no_start_n, 'no_exec': no_exec_n,
+               'rescued': rescued_n,
                'arrival_rate': round(ok_n / repeat, 2),
                'start_dev_max_m': dev_max, 'start_dev_missing': dev_missing,
                'pos_legs': len(pos_legs)}
-    log('VERDICT %s: %d/%d arrived (timeout %d no_start %d no_exec %d) '
-        'start_dev≤%s%s pos_legs=%d'
-        % (name, ok_n, repeat, timeout_n, no_start_n, no_exec_n,
+    log('VERDICT %s: %d/%d arrived (timeout %d no_start %d no_exec %d '
+        'rescued %d) start_dev≤%s%s pos_legs=%d'
+        % (name, ok_n, repeat, timeout_n, no_start_n, no_exec_n, rescued_n,
            ('%.2fm' % dev_max) if dev_max is not None else 'N/A',
            (' (GT缺失%d)' % dev_missing) if dev_missing else '',
            len(pos_legs)))
@@ -844,6 +910,8 @@ def main():
     ap.add_argument('--max-attempts', type=int,
                     default=GOAL_CLIENT_CFG['max_attempts'],
                     help='goalclient: 最大发送尝试次数')
+    ap.add_argument('--no-rescue', action='store_true',
+                    help='关闭 no_exec 聋救援（重发 walk_mode）; ④ 攒原生态样本用')
     ap.add_argument('--repeat', type=int, default=1,
                     help='单腿 spec 独立试次次数（腿间自动走回起点）')
     ap.add_argument('--start', type=float, nargs=3, metavar=('X', 'Y', 'YAW'),
@@ -860,7 +928,8 @@ def main():
     _LOGFH = open(a.log, 'a', buffering=1)
     GOAL_CLIENT_CFG.update(send_timeout=a.send_timeout,
                            cmd_watchdog=a.cmd_watchdog,
-                           max_attempts=max(a.max_attempts, 1))
+                           max_attempts=max(a.max_attempts, 1),
+                           no_rescue=a.no_rescue)
 
     # 域纪律: 未设置拒跑（防占人类域 0）
     domain = a.domain if a.domain is not None else (

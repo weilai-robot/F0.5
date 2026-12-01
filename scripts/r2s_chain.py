@@ -91,6 +91,12 @@ NO_EXEC_CMD_MIN = 1000    # /cmd_vel 帧 >1000 = 命令全程在流
 NO_EXEC_PATH_MAX = 0.3    # GT 位移 <0.3m = 机体没动（no_start 蠕漂族 GT 也 ≤0.13m,
                           # 但其 cmd=0 先入 no_start 分支, 两族不重叠）
 
+# /map boot 质检 — 12-01 A_r5 定谳: load_node 响应竞态 → map_server 编排脱钩 →
+# /map 永不发布 → planner 必卡死（结构死, 链上重发 goal 无用）。签名=nav2 action
+# 已在而 /map 迟迟不发 → BOOTFAIL(map_dead) 弃本腿（fresh 下试次自带整栈重启）。
+MAP_ECHO_TIMEOUT = 6      # /map latched 消息等待（transient_local, 在则 <1s 返回）
+MAP_GRACE_S = 30          # nav2 就绪后容忍 /map 缺席的窗（健康腿 nav2 active 前图已发）
+
 TOPICS = ['/mujoco/ground_truth', '/cmd_vel', '/cmd_vel_limiter', '/Odometry', '/tf']
 
 # P3 定版目标（真机同协议）; S*=spawn 备用点
@@ -222,6 +228,16 @@ def nav2_ready(env):
     return '/navigate_to_pose' in r.stdout
 
 
+def map_ready(env):
+    """/map 已发布? map_server=transient_local latched, 晚订者也能收到保留消息;
+    6s 收不到=没发布。--field metadata 只取头部（整图 data 太大）。"""
+    r = sh(env, ['timeout', str(MAP_ECHO_TIMEOUT), 'ros2', 'topic', 'echo',
+                 '/map', '--once', '--field', 'metadata',
+                 '--qos-durability', 'transient_local'],
+           timeout=MAP_ECHO_TIMEOUT + 3)
+    return 'resolution' in r.stdout
+
+
 # ---------- 证据留档（pane 留证 + no_start 定性） ----------
 
 _PIPED = set()          # (session, window, logdir) 已接 pipe-pane（幂等跳过）
@@ -344,7 +360,7 @@ def classify_failure_family(leg):
 
 def preflight(env, max_load, boot_wait=False, need_nav2=True, session=None,
               logdir=None):
-    """四门体检（load/TF/GT/nav2）。返回 (pass, detail)。
+    """五门体检（load/TF/GT/nav2/map）。返回 (pass, detail)。
     boot_wait=True 时轮询等栈就绪；need_nav2=False 供采图等无 nav2 场景。
     session+logdir 给了就顺路 pane 留证（轮询每轮补接, 幂等）。"""
     load1 = os.getloadavg()[0]
@@ -353,6 +369,7 @@ def preflight(env, max_load, boot_wait=False, need_nav2=True, session=None,
     detail = {'load1': load1}
 
     deadline = time.time() + (150 if boot_wait else 0)
+    nav2_green_t = None
     while True:
         if session and logdir:
             capture_panes(session, logdir)   # 窗未起也无妨, 轮询每轮补接
@@ -360,7 +377,16 @@ def preflight(env, max_load, boot_wait=False, need_nav2=True, session=None,
         body = tf_stamp_of(env, 'camera_init', 'body')
         gt = snap(env, Path('/tmp'), 'preflight_probe') if clock else None
         nav2 = nav2_ready(env) if need_nav2 else True
-        if clock and body and gt and nav2:
+        map_ok = True   # nav2 未就绪时不查（必缺, 记 nav2 即可）; 非 nav2 场景不查
+        if need_nav2 and nav2:
+            if nav2_green_t is None:
+                nav2_green_t = time.time()
+            map_ok = map_ready(env)
+            if not map_ok and time.time() - nav2_green_t > MAP_GRACE_S:
+                return False, dict(detail, reason=(
+                    '/map nav2 就绪后 %ds 未发布（map_server 编排脱钩签名,'
+                    ' planner 必卡; BOOTFAIL map_dead）' % MAP_GRACE_S))
+        if clock and body and gt and nav2 and map_ok:
             lag = clock - body
             detail.update(tf_lag_s=round(lag, 2), clock=round(clock, 1))
             if lag > TF_LAG_GATE:
@@ -373,12 +399,12 @@ def preflight(env, max_load, boot_wait=False, need_nav2=True, session=None,
             return True, detail
         if time.time() < deadline:
             miss = [n for n, v in (('clock', clock), ('tf', body), ('gt', gt),
-                                   ('nav2', nav2)) if not v]
+                                   ('nav2', nav2), ('map', map_ok)) if not v]
             log('  栈未就绪缺 %s，等 5s ...' % '/'.join(miss))
             time.sleep(5)
             continue
         miss = [n for n, v in (('clock', clock), ('tf', body), ('gt', gt),
-                               ('nav2', nav2)) if not v]
+                               ('nav2', nav2), ('map', map_ok)) if not v]
         return False, dict(detail, reason='栈未就绪: 缺 %s（栈没起或域不对）' % '/'.join(miss))
 
 

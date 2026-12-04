@@ -10,7 +10,7 @@
 #   脚本（RECORD_NAV=1 防递归），label 自动 auto_<HHMMSS>；本脚本也可直调
 #   （可带人工 label，如 T3_goal_01）。
 #
-# topic 集（单 bag；刻意不录点云/costmap）:
+# topic 集（单 bag；无点云；local/global costmap 自 12.15 起补入）:
 #   导航分析集 = record_nav_test.sh --nav 同款（11-06 goalmix045 真机实证可录）:
 #     /tf /tf_static /Odometry /odom /odom2map /localization_3d_confidence
 #     /cmd_vel /cmd_vel_limiter /plan
@@ -18,6 +18,17 @@
 #     /stand_mode /walk_mode
 #   下半身（换件前唯一机会）: /joint_states /imu/data /actuator_states /actuator_cmd
 #   原始 IMU: /livox/imu      事件: /trial_event（start/end 打点，对齐手机视频）
+#   代价地图（12-04 加；QoS 同 rviz_cfg/nav.rviz）:
+#     局部: /local_costmap/costmap /local_costmap/costmap_updates
+#       4x4m@0.05、2Hz ≈1.5MB/120s 腿
+#       —— 11-18 打圈归因缺的就是这块：门框/临时障碍是否被 costmap 认为顶住。
+#     全局: /global_costmap/costmap /global_costmap/costmap_updates
+#       车用图 167x176@0.05(8.4x8.8m)、0.5Hz ≈1.8MB/120s 腿；第二证据源
+#       —— 全局 voxel_layer 会累积真实障碍(combination_method=1 覆盖、clear 只 raytrace 8m)，
+#          看一次试次里门框周围障碍累积/是否逼出全局重规划；0.5Hz 采样偏粗，不替代 local。
+#     3D 标记体素: /local_costmap/voxel_marked_cloud（local 的 publish_voxel_map=True）
+#       —— costmap 只有 2D 结论，这张带 z 的标记点云用来判“致死格是门框本体、
+#          还是脚底/自身点漏进高度带”；不是原始点云，比原点云小 1~2 个量级。
 #
 # 用法:
 #   record_nav_trial.sh <label> -- <send_nav_goal_real.sh 参数...>
@@ -37,6 +48,7 @@
 # 输出: F1/reports/nav_test_record/<ts>_<label>/
 #     bag/  recorder.log  qos_override.yaml  pre_snapshot.txt  bag_info.txt  notes.md
 #     并向 reports/nav_test_record/trial_log.csv 追加一行（人工列留空待填）
+#     P3 质检: bag_info.txt 末尾 + notes.md 追加 /cmd_vel 帧数，0/缺失 → INVALID-RECORD
 # 离线: python3 navigation/tools/bag_analyze.py <bag目录> --goal X Y YAW
 #
 # Ctrl+C 语义: 一次 = 取消导航（send_nav_goal_real 内部 → CANCEL → safe_stand），
@@ -118,6 +130,9 @@ TOPICS=(
   /stand_mode /walk_mode
   /joint_states /imu/data /actuator_states /actuator_cmd
   /livox/imu /trial_event
+  /local_costmap/costmap /local_costmap/costmap_updates
+  /global_costmap/costmap /global_costmap/costmap_updates
+  /local_costmap/voxel_marked_cloud
 )
 TOPIC_LIST_OUT="$(ros2 topic list 2>/dev/null || true)"
 MISSING=()
@@ -161,6 +176,35 @@ cat > "${QOS_YAML}" <<'EOF'
 /actuator_cmd:
   history: keep_last
   depth: 200
+  reliability: best_effort
+  durability: volatile
+# costmap（局部+全局）：整图 latched（transient_local，订阅即得最后一帧，避免开头缺图）；
+# updates 是增量、发布端 volatile。两者都 reliable。QoS 与 rviz_cfg/nav.rviz 同口径。
+/local_costmap/costmap:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/local_costmap/costmap_updates:
+  history: keep_last
+  depth: 5
+  reliability: reliable
+  durability: volatile
+/global_costmap/costmap:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/global_costmap/costmap_updates:
+  history: keep_last
+  depth: 5
+  reliability: reliable
+  durability: volatile
+# 标记体素点云：发布端 nav2 默认 reliable；这里用 best_effort 订阅端（对 reliable
+# 发布端同样兼容），避免发布端 QoS 万一改动时整条漏录。
+/local_costmap/voxel_marked_cloud:
+  history: keep_last
+  depth: 5
   reliability: best_effort
   durability: volatile
 EOF
@@ -220,8 +264,30 @@ kill -INT "${REC_PID}" 2>/dev/null || true
 wait "${REC_PID}" 2>/dev/null || true
 ros2 bag info "${BAG_PATH}" > "${RUN_DIR}/bag_info.txt" 2>&1 || true
 
+# ── P3 收录质检（12-04）：/cmd_vel 必须非零帧 ──
+#  录制端 DDS discovery 可能压根没订上 /cmd_vel（155856 实锤：topic 在案但 Count=0），
+#  该腿命令侧不可用，"命令→响应"类比例不许把它算进分母。只标注，不改 RC/tail/台账。
+CMDVEL_N=$(awk -F'|' '$1 ~ /Topic: \/cmd_vel[[:space:]]*$/ {
+    for (i=1;i<=NF;i++) if ($i ~ /Count:/) { gsub(/[^0-9]/, "", $i); print $i; exit }
+  }' "${RUN_DIR}/bag_info.txt" 2>/dev/null)
+case "${CMDVEL_N}" in ''|*[!0-9]*) CMDVEL_N="" ;; esac
+if [ -z "${CMDVEL_N}" ] || [ "${CMDVEL_N}" -eq 0 ]; then
+  echo -e "${RED}[trial] P3 质检: /cmd_vel 帧数=${CMDVEL_N:-缺失} → INVALID-RECORD（本腿不得计入比例）${NC}"
+  { printf '\n--- P3 收录质检 ---\n'
+    printf '/cmd_vel 帧数: %s\n' "${CMDVEL_N:-缺失}"
+    printf '判定: INVALID-RECORD（命令侧不可用；本腿不得计入任何命令→响应比例）\n'
+  } >> "${RUN_DIR}/bag_info.txt"
+  P3_NOTE="⚠️ INVALID-RECORD（/cmd_vel 帧数=${CMDVEL_N:-缺失}；本腿不计入比例）"
+else
+  { printf '\n--- P3 收录质检 ---\n'
+    printf '/cmd_vel 帧数: %s\n' "${CMDVEL_N}"
+    printf '判定: OK\n'
+  } >> "${RUN_DIR}/bag_info.txt"
+  P3_NOTE="✅ OK（/cmd_vel 帧数=${CMDVEL_N}）"
+fi
+
 cat > "${RUN_DIR}/notes.md" <<EOF
-# 试次记录（换下半身前基线 2026-11-18）
+# 试次记录
 
 - **label**: ${SAFE_LABEL}
 - **goal args**: ${GOAL_ARGS[*]}
@@ -231,6 +297,7 @@ cat > "${RUN_DIR}/notes.md" <<EOF
 - **摔**: 否 / 是（方向/程度：___）
 - **皮尺距墙/障碍 min 距离**: ___m
 - **备注**: ___（姿态异常/NSM 行为/声音等）
+- **P3 质检**: ${P3_NOTE}
 EOF
 
 LOG_CSV="${REPORT_ROOT}/trial_log.csv"

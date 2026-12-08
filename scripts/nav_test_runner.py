@@ -138,7 +138,7 @@ class MetricsCalculator:
         # ── 尾录锁帧: 结果到达 (terminal_gt_idx) 之后的延伸帧只参与摔倒/碰撞检测,
         #    完成时间/位置误差/路径效率/漂移/速度/RTF 一律按锁帧切片计算,
         #    与不尾录时口径一致 (批次可比) ──
-        if self.terminal_gt_idx is not None and 0 < self.terminal_gt_idx < len(self.gt_data):
+        if self.terminal_gt_idx is not None and 0 < self.terminal_gt_idx <= len(self.gt_data):
             term_gt = self.gt_data[:self.terminal_gt_idx]
             term_sim_t = term_gt[-1][0]
             term_odom = [d for d in self.odom_paired_data if d[0] <= term_sim_t]
@@ -147,7 +147,9 @@ class MetricsCalculator:
         else:
             term_gt = self.gt_data
             term_odom = self.odom_paired_data
-            term_cmd = self.cmd_vel_data
+            # 未锁终帧（如 NO_GT）也不能把尾录窗的命令算进主指标
+            term_cmd = [d for d in self.cmd_vel_data
+                        if self.end_time is None or d[0] <= self.end_time]
 
         # === P0: 摔倒 + 碰撞 ===
         m["fall"] = self.fall_detected
@@ -542,6 +544,17 @@ class NavTestNode(Node):
         sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         self.metrics.add_odom(sim_t, msg.pose.pose.position.x, msg.pose.pose.position.y)
 
+    def _lock_terminal(self):
+        """幂等锁终帧：idx 未设则锁到当前 GT 长度，end_time 未设则取当前时刻。
+
+        结果/超时/拒绝/人工中断任一终态都只写在途帧之后的边界，尾录延伸帧
+        不参与 position/path/drift/completion 主指标（只留摔倒/碰撞检测）。
+        """
+        if self.metrics.terminal_gt_idx is None:
+            self.metrics.terminal_gt_idx = len(self.metrics.gt_data)
+        if self.metrics.end_time is None:
+            self.metrics.end_time = time.monotonic()
+
     def _timeout_check(self):
         if self.finished:
             return
@@ -549,6 +562,7 @@ class NavTestNode(Node):
         if elapsed >= self.timeout_sec:
             self.get_logger().warn(f"超时 ({self.timeout_sec}s)，终止测试")
             self.result_status = "TIMEOUT"
+            self._lock_terminal()
             self.finished = True
 
     def send_goal(self):
@@ -556,6 +570,7 @@ class NavTestNode(Node):
         if not self._action_client.wait_for_server(timeout_sec=10.0):
             self.get_logger().error("Nav2 action server 不可用 (10s)")
             self.result_status = "NO_NAV2"
+            self._lock_terminal()
             self.finished = True
             return
 
@@ -591,7 +606,7 @@ class NavTestNode(Node):
         if not goal_handle.accepted:
             self.get_logger().error("Nav2 拒绝了目标")
             self.result_status = "REJECTED"
-            self.metrics.terminal_gt_idx = len(self.metrics.gt_data)
+            self._lock_terminal()
             self.finished = True
             return
         self.get_logger().info("Nav2 接受目标，导航中...")
@@ -607,8 +622,7 @@ class NavTestNode(Node):
             self.get_logger().warn(f"Nav2 报告失败 (status={status})")
             self.result_status = f"FAILED_{status}"
         # 锁终帧: 此刻的 GT 帧数即指标口径边界, 之后的尾录延伸帧只做摔倒/碰撞检测
-        self.metrics.terminal_gt_idx = len(self.metrics.gt_data)
-        self.metrics.end_time = time.monotonic()
+        self._lock_terminal()
         self.finished = True
 
 
@@ -921,9 +935,8 @@ def run_single_test(scenario_name: str, params: dict, report_dir: str) -> dict:
         if not node.finished:
             print(f"\n  ⚠ {status} — 中断采集，正在保存已有数据...")
             node.result_status = status
+            node._lock_terminal()
             node.finished = True
-            if node.metrics.end_time is None:
-                node.metrics.end_time = time.monotonic()
 
     def _on_signal(signum, _frame):
         name = "INTERRUPTED" if signum == signal.SIGINT else "TERMINATED"

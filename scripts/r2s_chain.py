@@ -34,6 +34,13 @@
 #   - /mujoco/ground_truth 无数据拒跑（栈没起/域不对）
 #   - 链中某腿失败不中断后续腿（抢占自愈），最后汇总+退出码 3
 #   - 全程结束自动 stand_mode（walk 零令蠕漂教训）
+#   - 每腿录包含 /plan、/tf_static、mode 与 costmap（与 record_nav_trial.sh 同
+#     topic/QoS 口径, 见 TOPICS/QOS_OVERRIDE_YAML）; /tf_static 显式
+#     transient_local（真机包里那 3 条是启动时序碰巧录到的, 不能依赖）
+#   - Ctrl+C/SIGTERM: 腿内 finally 先 cancel_all_goals 停发令 → 停 recorder 收
+#     metadata; main 收尾再 cancel_all_goals → stand_down, 在途腿
+#     status=INTERRUPTED 落 results.json（interrupted=true, 退出码 130）。
+#     stand 过渡发生在该腿 recorder 关闭之后, 故不进包（v2 订正, 已知）
 #   - pane 留证: launcher tmux 各窗控制台输出 pipe-pane 全程落盘
 #     <bagroot>/logs/<试次>/<窗口>.log（11-30 教训: TIMEOUT 后 kill_session
 #     焚掉 nav2 pane, no-start 根因只剩 bag 旁证; 无条件全抓, 不做失败预判）;
@@ -97,7 +104,67 @@ NO_EXEC_PATH_MAX = 0.3    # GT 位移 <0.3m = 机体没动（no_start 蠕漂族 
 MAP_ECHO_TIMEOUT = 6      # /map latched 消息等待（transient_local, 在则 <1s 返回）
 MAP_GRACE_S = 30          # nav2 就绪后容忍 /map 缺席的窗（健康腿 nav2 active 前图已发）
 
-TOPICS = ['/mujoco/ground_truth', '/cmd_vel', '/cmd_vel_limiter', '/Odometry', '/tf']
+# 与 record_nav_trial.sh 对齐（12.15 runbook 的 L1/plan 与 L4 costmap 取证需要）:
+# /plan + costmap + voxel + /tf_static + mode 话题; QoS 见 QOS_OVERRIDE_YAML。
+TOPICS = ['/mujoco/ground_truth', '/cmd_vel', '/cmd_vel_limiter', '/Odometry', '/tf',
+          '/plan', '/tf_static', '/stand_mode', '/walk_mode',
+          '/local_costmap/costmap', '/local_costmap/costmap_updates',
+          '/global_costmap/costmap', '/global_costmap/costmap_updates',
+          # 体素: 现栈实际话题是 voxel_grid (VoxelGrid, reliable+transient_local);
+          # voxel_marked_cloud 是早期脚本里的名字, 现栈无此发布者, 录不到也不报错。
+          '/local_costmap/voxel_grid',
+          '/local_costmap/voxel_marked_cloud']
+
+# 录包 QoS 覆盖（与 record_nav_trial.sh 同口径）:
+#   costmap 整图 = reliable + transient_local (depth 1), *_updates = reliable + volatile
+#   (depth 5); voxel_grid 与整图同 QoS (发布端 reliable+transient_local, volatile
+#   订阅不兼容会零消息), 旧名 voxel_marked_cloud 保 best_effort 兜真机自定义插件;
+#   /tf_static 必须显式 transient_local——真机包里那 3 条是启动时序碰巧录到的, 不能依赖。
+QOS_OVERRIDE_YAML = """\
+/Odometry:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/tf_static:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/local_costmap/costmap:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/local_costmap/costmap_updates:
+  history: keep_last
+  depth: 5
+  reliability: reliable
+  durability: volatile
+/global_costmap/costmap:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/global_costmap/costmap_updates:
+  history: keep_last
+  depth: 5
+  reliability: reliable
+  durability: volatile
+/local_costmap/voxel_grid:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/local_costmap/voxel_marked_cloud:
+  history: keep_last
+  depth: 5
+  reliability: best_effort
+  durability: volatile
+"""
+
+_STOP = {'flag': False}          # 中断标志（handler 置位; 主流程靠 KeyboardInterrupt 退出）
+_CURRENT_LEG = {'leg': None}     # 在途腿骨架: 中断时据此写 status=INTERRUPTED
 
 # P3 定版目标（真机同协议）; S*=spawn 备用点
 PASS1 = [('A', -3.22, 3.24, 0.0), ('S1', 0.14, 0.51, 0.0),
@@ -440,14 +507,26 @@ def goalclient_cmd(env, x, y, yaw_deg, goal_timeout):
     if cfg.get('no_rescue'):
         argv.append('--no-rescue')
     try:
-        r = subprocess.run(argv, env=env, capture_output=True, text=True,
-                           timeout=goal_timeout + 60)
-        return r.stdout + r.stderr, r.returncode
-    except subprocess.TimeoutExpired as e:   # 内部预算兜底, 理论不可达
-        out = e.stdout or ''
-        if isinstance(out, bytes):
-            out = out.decode(errors='replace')
-        return out, 124
+        p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    except OSError as e:   # 解释器/脚本本身起不来
+        return 'goalclient Popen 失败: %s' % e, 127
+    try:
+        out, err = p.communicate(timeout=goal_timeout + 60)
+        return (out or '') + (err or ''), p.returncode
+    except subprocess.TimeoutExpired:   # 内部预算兜底, 理论不可达
+        p.kill()
+        out, err = p.communicate()
+        return (out or '') + (err or ''), 124
+    except BaseException:
+        # KeyboardInterrupt/SIGTERM: 不能留 goalclient 孤儿继续等 goal
+        p.terminate()
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+        raise
 
 
 def goalclient_main(a):
@@ -475,7 +554,7 @@ def goalclient_main(a):
     from geometry_msgs.msg import PoseStamped, Twist
     from std_msgs.msg import Float64MultiArray
 
-    STATUS_MAP = {4: 'SUCCEEDED', 5: 'ABORTED', 6: 'CANCELED'}  # GoalStatus 枚举值
+    STATUS_MAP = {4: 'SUCCEEDED', 5: 'CANCELED', 6: 'ABORTED'}  # GoalStatus 枚举值
     yaw = math.radians(a.yaw or 0.0)
     goal = NavigateToPose.Goal()
     goal.pose = PoseStamped()
@@ -491,6 +570,7 @@ def goalclient_main(a):
     cmd = {'total': 0, 'active': 0, 'first_delay': None, 'accept_t': None,
            'first_t': None, 'gt_path0': None}
     gt = {'last_path': None}
+    accepted = {'gh': None}   # 在途已受理 goal: 中断时 finally 里取消, 不留孤儿
 
     def on_cmd(m):
         if abs(m.linear.x) > 0.05 or abs(m.angular.z) > 0.05:   # 同指纹口径
@@ -574,6 +654,7 @@ def goalclient_main(a):
             if not gh.accepted:
                 log('goalclient: attempt %d goal 被拒 → 重发' % info['attempts'])
                 continue
+            accepted['gh'] = gh
             info['send_lag_s'] = round(time.monotonic() - t_send, 2)
             cmd['active'] = 0
             cmd['first_delay'] = None
@@ -588,6 +669,7 @@ def goalclient_main(a):
                 log('goalclient: attempt %d 受理后 %.0fs 零 /cmd_vel → 取消重发'
                     % (info['attempts'], a.cmd_watchdog))
                 cancel(gh)
+                accepted['gh'] = None
                 continue
             while not res_fut.done() and time.monotonic() < total_deadline:
                 rclpy.spin_once(node, timeout_sec=0.5)
@@ -599,10 +681,13 @@ def goalclient_main(a):
             else:
                 info['status'] = 'TIMEOUT'
                 cancel(gh)
+            accepted['gh'] = None   # 已终态/已取消
             break
         _emit_goalclient(info, cmd)
         return 0 if terminal else 124
     finally:
+        if accepted['gh'] is not None:   # 中断路径: 撤掉在途 goal
+            cancel(accepted['gh'])
         try:
             node.destroy_node()
         except Exception:
@@ -620,6 +705,91 @@ def _emit_goalclient(info, cmd):
     print('R2S_GOALCLIENT ' + json.dumps(info), flush=True)
 
 
+def cancel_all_goals(env):
+    """取消导航栈全部 goal（CancelGoal 全零 uuid+stamp = 取消所有）。
+
+    中断清场第一步: 先让 nav2 停发令, 再停 recorder。不依赖 rclpy 节点,
+    也用不上 goal id。服务不在/已 cancel 完都只记 rc, 不阻断收尾。
+
+    请求必须是块式 YAML: ros2 CLI 的 YAML 解析器处理单行
+    ``{goal_info: {goal_id: {...}, stamp: {...}}}`` 时会把 stamp 挂到 UUID
+    对象上, 报 ``'UUID' object has no attribute 'stamp'``（已实测）。
+    """
+    req = ('goal_info:\n'
+           '  goal_id:\n'
+           '    uuid: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]\n'
+           '  stamp:\n'
+           '    sec: 0\n'
+           '    nanosec: 0')
+    try:
+        r = subprocess.run(
+            ['timeout', '10', 'ros2', 'service', 'call',
+             '/navigate_to_pose/_action/cancel_goal',
+             'action_msgs/srv/CancelGoal', req],
+            env=env, capture_output=True, text=True, timeout=12)
+        log('cancel_all_goals rc=%d' % r.returncode)
+    except Exception as e:
+        log('cancel_all_goals 异常: %s' % e)
+
+
+def stop_recorder(rec, timeout=15):
+    """幂等停 recorder: 先 SIGINT 让 rosbag2 优雅收 metadata, 超时才 kill。"""
+    if rec is None or rec.poll() is not None:
+        return
+    rec.send_signal(signal.SIGINT)
+    try:
+        rec.wait(timeout=timeout)
+        log('stop_recorder rc=%s' % rec.returncode)
+    except subprocess.TimeoutExpired:
+        log('stop_recorder TIMEOUT -> kill')
+        rec.kill()
+        try:
+            rec.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def ensure_bag_metadata(bag, env):
+    """recorder 崩溃退出（如长腿触发 SQLITE_BUSY）会丢 metadata.yaml，从 db3 重建。
+
+    实测 78s ABORT 腿: recorder 抛 SqliteException(database is locked) 后 terminate，
+    rec.poll() 已死 → stop_recorder 直接返回；reindex 后 77.8s/384 帧 voxel_grid 全恢复。
+    """
+    if not bag.is_dir() or (bag / 'metadata.yaml').is_file():
+        return
+    if not list(bag.glob('*.db3')):
+        log('bag %s 缺 metadata 且无 db3，跳过 reindex' % bag)
+        return
+    try:
+        r = subprocess.run(['ros2', 'bag', 'reindex', str(bag)], env=env,
+                           capture_output=True, text=True, timeout=120)
+        ok = (bag / 'metadata.yaml').is_file()
+        log('bag reindex %s rc=%d metadata=%s' % (bag, r.returncode, ok))
+        if not ok:
+            log('bag reindex stderr: %s' % (r.stderr or '')[-400:])
+    except Exception as e:
+        log('bag reindex 异常: %s' % e)
+
+
+def qos_override_path(bagroot):
+    p = Path(bagroot) / 'qos_override.yaml'
+    if not p.is_file():
+        p.write_text(QOS_OVERRIDE_YAML)
+    return p
+
+
+def on_signal(signum, frame):
+    """SIGINT/SIGTERM → 置位并抛 KeyboardInterrupt, 由 try/finally 统一清场。
+
+    收尾中再按 Ctrl+C: 不再抛（否则会跳过 recorder 停止/落盘), 只记一笔。
+    """
+    if _STOP['flag']:
+        log('再次收到信号 %d: 已在收尾, 忽略' % signum)
+        return
+    _STOP['flag'] = True
+    raise KeyboardInterrupt
+
+
 def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     yaw = math.radians(yaw_deg)
     qz, qw = math.sin(yaw / 2), math.cos(yaw / 2)
@@ -628,74 +798,94 @@ def run_leg(env, bagroot, name, x, y, yaw_deg, goal_timeout):
     gt0 = snap(env, bagroot, name + '_start')
 
     bag = next_bag_dir(bagroot, name)
-    rec = subprocess.Popen(['ros2', 'bag', 'record', '-o', str(bag)] + TOPICS,
-                           env=env, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL,
-                           start_new_session=True)
-    time.sleep(1)
-    # walk_mode: 控制端 1s 节流, 发 2.5s 保险（防零令蠕漂）
-    sh(env, ['timeout', '2.5', 'ros2', 'topic', 'pub', '-r', '5',
-             '/walk_mode', 'std_msgs/msg/Float32', 'data: 0.0'])
-    goal_yaml = ('{pose: {header: {frame_id: map}, pose: {position: '
-                 '{x: %s, y: %s, z: 0.0}, orientation: {x: 0.0, y: 0.0, '
-                 'z: %.6f, w: %.6f}}}}' % (x, y, qz, qw))
-    resfile = bagroot / ('result_%s.txt' % name)
-    # goal 发送: 默认 goalclient（send 响应看门狗, 11-30 no-start 定谳修法）;
-    # 客户端崩溃（无 json 终行）才回退 legacy 一次性 CLI（发/收一体无 send 段超时）。
-    out, rc = None, None
-    try:
-        out, rc = goalclient_cmd(env, x, y, yaw_deg, goal_timeout)
-        if 'R2S_GOALCLIENT' not in out:
-            raise RuntimeError('goalclient 无 json 终行 (rc=%d)' % rc)
-    except Exception as e:
-        log('goalclient 异常(%s) → 回退 legacy send_goal CLI' % e)
-        out = None
-    if out is None:
-        try:
-            r = subprocess.run(
-                ['timeout', str(goal_timeout), 'ros2', 'action', 'send_goal',
-                 '/navigate_to_pose', 'nav2_msgs/action/NavigateToPose', goal_yaml],
-                env=env, capture_output=True, text=True, timeout=goal_timeout + 15)
-            out, rc = r.stdout + r.stderr, r.returncode
-        except subprocess.TimeoutExpired as e:
-            out, rc = (e.stdout or b''), 124
-            if isinstance(out, bytes):
-                out = out.decode(errors='replace')
-    resfile.write_text(out)
-    dur = time.time() - t0
-
-    rec.send_signal(signal.SIGINT)
-    try:
-        rec.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        rec.kill()
-    gt1 = snap(env, bagroot, name + '_end')
-
-    status = status_from_output(out, rc)
+    # 骨架先登记: 中断时 finally 把它标 INTERRUPTED, main 据此落 results.json
+    # （不靠解析 goalclient 输出——SIGINT 杀掉它时不会有 R2S_GOALCLIENT 行）。
     leg = {'name': name, 'goal': {'x': x, 'y': y, 'yaw_deg': yaw_deg},
-           'status': status, 'ok': status == 'SUCCEEDED',
-           'dur_s': round(dur, 1), 'bag': str(bag)}
-    gc = goalclient_json(out)
-    if gc:
-        leg['goalclient'] = gc   # attempts/send_lag_s/first_cmd_delay_s/rescued 取证落盘
-        if gc.get('rescued'):
-            leg['rescued'] = True   # ③ 救援已触发（救活与否看 status）
-    if gt0 and gt1:
-        err = math.hypot(x - gt1[1], y - gt1[2])
-        leg.update(start_pos=[round(gt0[1], 3), round(gt0[2], 3)],
-                   landing=[round(gt1[1], 3), round(gt1[2], 3)],
-                   err_m=round(err, 2),
-                   yaw_resid_deg=round(abs(yaw_err_deg(yaw, gt1[6])), 1),
-                   col=gt1[8], path_m=round(gt1[9] - gt0[9], 2),
-                   sim_t=round(gt1[0], 1))
-        log('LEG %s %s %.1fs err=%.2fm yawresid=%.1f° col=%d path=%.2fm'
-            % (name, status, dur, err, leg['yaw_resid_deg'], gt1[8],
-               leg['path_m']))
-    else:
-        leg['warn'] = 'GT 快照缺失(start=%s end=%s)' % (gt0 is not None, gt1 is not None)
-        log('LEG %s %s %.1fs （GT 快照缺失，无指标）' % (name, status, dur))
-    classify_failure_family(leg)
-    return leg
+           'status': 'INTERRUPTED', 'ok': False, 'dur_s': None, 'bag': str(bag)}
+    _CURRENT_LEG['leg'] = leg
+    rec = None
+    rec_err = None
+    try:
+        # recorder stderr 落文件: 长腿偶发 SqliteException(database is locked) 会崩溃退出,
+        # 崩溃原因只在 stderr 里（见 ensure_bag_metadata 的 reindex 兜底）。
+        rec_err = open(str(bag) + '.rec.err', 'w')
+        rec = subprocess.Popen(
+            ['ros2', 'bag', 'record', '-o', str(bag),
+             '--qos-profile-overrides-path', str(qos_override_path(bagroot))]
+            + TOPICS,
+            env=env, stdout=subprocess.DEVNULL,
+            stderr=rec_err,
+            start_new_session=True)
+        time.sleep(1)
+        # walk_mode: 控制端 1s 节流, 发 2.5s 保险（防零令蠕漂）
+        sh(env, ['timeout', '2.5', 'ros2', 'topic', 'pub', '-r', '5',
+                 '/walk_mode', 'std_msgs/msg/Float32', 'data: 0.0'])
+        goal_yaml = ('{pose: {header: {frame_id: map}, pose: {position: '
+                     '{x: %s, y: %s, z: 0.0}, orientation: {x: 0.0, y: 0.0, '
+                     'z: %.6f, w: %.6f}}}}' % (x, y, qz, qw))
+        resfile = bagroot / ('result_%s.txt' % name)
+        # goal 发送: 默认 goalclient（send 响应看门狗, 11-30 no-start 定谳修法）;
+        # 客户端崩溃（无 json 终行）才回退 legacy 一次性 CLI（发/收一体无 send 段超时）。
+        out, rc = None, None
+        try:
+            out, rc = goalclient_cmd(env, x, y, yaw_deg, goal_timeout)
+            if 'R2S_GOALCLIENT' not in out:
+                raise RuntimeError('goalclient 无 json 终行 (rc=%d)' % rc)
+        except Exception as e:
+            log('goalclient 异常(%s) → 回退 legacy send_goal CLI' % e)
+            out = None
+        if out is None:
+            try:
+                r = subprocess.run(
+                    ['timeout', str(goal_timeout), 'ros2', 'action', 'send_goal',
+                     '/navigate_to_pose', 'nav2_msgs/action/NavigateToPose', goal_yaml],
+                    env=env, capture_output=True, text=True, timeout=goal_timeout + 15)
+                out, rc = r.stdout + r.stderr, r.returncode
+            except subprocess.TimeoutExpired as e:
+                out, rc = (e.stdout or b''), 124
+                if isinstance(out, bytes):
+                    out = out.decode(errors='replace')
+        resfile.write_text(out)
+        dur = time.time() - t0
+
+        status = status_from_output(out, rc)
+        leg.update(status=status, ok=status == 'SUCCEEDED', dur_s=round(dur, 1))
+        gc = goalclient_json(out)
+        if gc:
+            leg['goalclient'] = gc   # attempts/send_lag_s/first_cmd_delay_s/rescued 取证落盘
+            if gc.get('rescued'):
+                leg['rescued'] = True   # ③ 救援已触发（救活与否看 status）
+        gt1 = snap(env, bagroot, name + '_end')
+        if gt0 and gt1:
+            err = math.hypot(x - gt1[1], y - gt1[2])
+            leg.update(start_pos=[round(gt0[1], 3), round(gt0[2], 3)],
+                       landing=[round(gt1[1], 3), round(gt1[2], 3)],
+                       err_m=round(err, 2),
+                       yaw_resid_deg=round(abs(yaw_err_deg(yaw, gt1[6])), 1),
+                       col=gt1[8], path_m=round(gt1[9] - gt0[9], 2),
+                       sim_t=round(gt1[0], 1))
+            log('LEG %s %s %.1fs err=%.2fm yawresid=%.1f° col=%d path=%.2fm'
+                % (name, status, dur, err, leg['yaw_resid_deg'], gt1[8],
+                   leg['path_m']))
+        else:
+            leg['warn'] = 'GT 快照缺失(start=%s end=%s)' % (gt0 is not None, gt1 is not None)
+            log('LEG %s %s %.1fs （GT 快照缺失，无指标）' % (name, status, dur))
+        classify_failure_family(leg)
+        _CURRENT_LEG['leg'] = None
+        return leg
+    finally:
+        # 腿内异常/中断清场: 先 cancel 让 nav2 停发令, 再停 recorder 收 metadata。
+        # 正常结束也走这条路径（cancel-all 对无在途 goal 是空操作）。
+        # 注: /stand_mode 在 main 的 finally 里、本腿 recorder 已关之后才切,
+        # 故 stand 过渡不进本腿 bag（v2 订正, 本轮不改 recorder 生命周期）。
+        cancel_all_goals(env)
+        stop_recorder(rec)
+        if rec_err is not None:
+            rec_err.close()
+        ensure_bag_metadata(bag, env)
+        if _STOP['flag']:
+            leg.update(status='INTERRUPTED', ok=False,
+                       dur_s=round(time.time() - t0, 1))
 
 
 def stand_down(env):
@@ -960,6 +1150,9 @@ def main():
 
     global _LOGFH
     _LOGFH = open(a.log, 'a', buffering=1)
+    # SIGINT/SIGTERM 统一走 on_signal: 抛 KeyboardInterrupt, 由 try/finally 清场
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
     GOAL_CLIENT_CFG.update(send_timeout=a.send_timeout,
                            cmd_watchdog=a.cmd_watchdog,
                            max_attempts=max(a.max_attempts, 1),
@@ -978,7 +1171,11 @@ def main():
         if a.x is None or a.y is None:
             sys.exit('[FATAL] goalclient 需 --x --y（--yaw 可选）')
         os.environ['ROS_DOMAIN_ID'] = str(domain)
-        sys.exit(goalclient_main(a))
+        try:
+            sys.exit(goalclient_main(a))
+        except KeyboardInterrupt:   # 中断: goalclient_main finally 已撤在途 goal
+            log('goalclient 中断 → 退出')
+            sys.exit(130)
     if a.fresh and not a.boot:
         sys.exit('[FATAL] --fresh 需要 --boot（逐试次重启栈没有 boot 权限无从谈起）')
     if a.fresh and a.start:
@@ -1040,29 +1237,42 @@ def main():
             sys.exit('[FATAL] goals JSON 解析失败: %s' % e)
     log('计划 %d 腿: %s' % (len(legs_spec), [s[0] for s in legs_spec]))
 
-    if a.fresh:
-        if len(legs_spec) > 1:
-            sys.exit('[FATAL] --fresh 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
-        legs, verdict = run_repeat_fresh(
-            env, bagroot, legs_spec[0], a.goal_timeout, max(a.repeat, 1),
-            {'ws': a.ws, 'session': a.session, 'logpath': a.log,
-             'max_load': a.max_load})
-    elif a.repeat > 1 or a.start:
-        if len(legs_spec) > 1:
-            sys.exit('[FATAL] --repeat/--start 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
-        legs, verdict = run_repeat(env, bagroot, legs_spec[0], a.goal_timeout,
-                                   max(a.repeat, 1), a.start)
-    else:
-        legs, verdict = [], None
-        for (name, x, y, yaw) in legs_spec:   # 链式: 腿间仅快照 ~6s, 零长空闲
-            legs.append(run_leg(env, bagroot, name, x, y, yaw, a.goal_timeout))
+    legs, verdict = [], None
+    interrupted = False
+    try:
+        if a.fresh:
+            if len(legs_spec) > 1:
+                sys.exit('[FATAL] --fresh 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
+            legs, verdict = run_repeat_fresh(
+                env, bagroot, legs_spec[0], a.goal_timeout, max(a.repeat, 1),
+                {'ws': a.ws, 'session': a.session, 'logpath': a.log,
+                 'max_load': a.max_load})
+        elif a.repeat > 1 or a.start:
+            if len(legs_spec) > 1:
+                sys.exit('[FATAL] --repeat/--start 只支持单腿 spec（leg 单腿 / goals 单元素数组）')
+            legs, verdict = run_repeat(env, bagroot, legs_spec[0], a.goal_timeout,
+                                       max(a.repeat, 1), a.start)
+        else:
+            for (name, x, y, yaw) in legs_spec:   # 链式: 腿间仅快照 ~6s, 零长空闲
+                legs.append(run_leg(env, bagroot, name, x, y, yaw, a.goal_timeout))
+    except KeyboardInterrupt:
+        # run_leg 的 finally 已 cancel+停 recorder; 这里补收尾与在途腿落盘
+        interrupted = True
+        log('收到中断: 在途腿标 INTERRUPTED, 收尾 cancel_all_goals → stand_down')
+        pending = _CURRENT_LEG.get('leg')
+        if pending is not None:
+            legs.append(pending)   # repeat/fresh 的已完成腿在其局部列表, 中断即失（已知）
+    finally:
+        _CURRENT_LEG['leg'] = None
+        cancel_all_goals(env)   # 幂等; 兜 preflight/收尾阶段收到的信号
+        stand_down(env)
 
-    stand_down(env)
     snap(env, bagroot, 'final')
     out_json = Path(a.json) if a.json else bagroot / 'results.json'
     write_results(out_json, {'cmd': a.cmd, 'domain': domain,
                              'session': a.session if a.boot else None,
                              'bagroot': str(bagroot),
+                             'interrupted': interrupted,
                              'pane_logs': str(bagroot / 'logs')
                              if (bagroot / 'logs').is_dir() else None},
                   pf, legs, verdict)
@@ -1071,6 +1281,8 @@ def main():
     if a.boot and a.kill_session:
         capture_panes_final(a.session)   # 收摊前补 boot 头证据（--boot 才自有 session）
         kill_session(a.session)
+    if interrupted:
+        sys.exit(130)
     ok_n = sum(1 for l in legs if l.get('ok'))
     sys.exit(0 if ok_n == len(legs) else 3)
 

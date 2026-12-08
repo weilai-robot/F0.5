@@ -14,7 +14,8 @@ nav_test_runner.py — 导航仿真自动化测试 + 指标计算
     result.json       — 汇总指标
     report.md         — 可读报告
     timeseries.json   — 逐帧 GT/odom/cmd_vel
-    gt.csv / odom.csv / odom_gt_paired.csv / cmd_vel.csv
+    gt.csv / odom.csv / odom_gt_paired.csv / cmd_vel.csv /
+    confidence.csv / odom2map.csv / baselink2map.csv
     pidstat.log       — 可选
   reports/latest → 最近一次试验目录
 
@@ -51,7 +52,7 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float64MultiArray, Float32
 from geometry_msgs.msg import Twist, PoseStamped
 from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose
@@ -78,6 +79,10 @@ class MetricsCalculator:
         self.odom_data = []      # [(sim_time, x, y)]
         # odom-GT 逐帧配对数据 (用于漂移统计)
         self.odom_paired_data = []  # [(sim_t, gt_x, gt_y, odom_x, odom_y, drift_xy)]
+        # ICP 置信度 loc_fitness_ 与 map→odom 修正量 (逐帧)
+        self.confidence_data = []   # [(wall_t, loc_fitness)]
+        self.odom2map_data = []     # [(sim_t, x, y)]
+        self.baselink2map_data = [] # [(sim_t, x, y)] ICP 纠正后的 map 系位姿
 
         self.start_time = None     # goal 发出时刻 (wall clock)
         self.goal_sent_time = None  # goal 发出时刻 (wall clock, 用于 plan_time)
@@ -130,6 +135,18 @@ class MetricsCalculator:
                 drift = math.sqrt((x - best_gt[1])**2 + (y - best_gt[2])**2)
                 self.odom_paired_data.append(
                     (sim_time, best_gt[1], best_gt[2], x, y, drift))
+
+    def add_confidence(self, wall_time: float, fitness: float):
+        """ICP 置信度 loc_fitness_，用于判定该次 ICP 是否被接受"""
+        self.confidence_data.append((wall_time, fitness))
+
+    def add_odom2map(self, sim_time: float, x: float, y: float):
+        """map→odom ICP 修正量，与 /Odometry 同源比对"""
+        self.odom2map_data.append((sim_time, x, y))
+
+    def add_baselink2map(self, sim_time: float, x: float, y: float):
+        """ICP 纠正后的 map 系位姿 (map→odom ∘ odom→base)"""
+        self.baselink2map_data.append((sim_time, x, y))
 
     def compute_metrics(self, goal_x: float, goal_y: float, timeout_sec: float) -> dict:
         """计算全部指标"""
@@ -520,6 +537,12 @@ class NavTestNode(Node):
                                   self._cmd_vel_cb, 10)
         self.create_subscription(Odometry, "/Odometry",
                                   self._odom_cb, sensor_qos)
+        self.create_subscription(Odometry, "/odom2map",
+                                  self._odom2map_cb, sensor_qos)
+        self.create_subscription(Float32, "/localization_3d_confidence",
+                                  self._confidence_cb, 10)
+        self.create_subscription(Odometry, "/baselink2map",
+                                  self._baselink2map_cb, sensor_qos)
 
         # Nav2 action client
         self._action_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
@@ -543,6 +566,17 @@ class NavTestNode(Node):
     def _odom_cb(self, msg: Odometry):
         sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         self.metrics.add_odom(sim_t, msg.pose.pose.position.x, msg.pose.pose.position.y)
+
+    def _odom2map_cb(self, msg: Odometry):
+        sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.metrics.add_odom2map(sim_t, msg.pose.pose.position.x, msg.pose.pose.position.y)
+
+    def _confidence_cb(self, msg: Float32):
+        self.metrics.add_confidence(time.monotonic(), float(msg.data))
+
+    def _baselink2map_cb(self, msg: Odometry):
+        sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.metrics.add_baselink2map(sim_t, msg.pose.pose.position.x, msg.pose.pose.position.y)
 
     def _lock_terminal(self):
         """幂等锁终帧：idx 未设则锁到当前 GT 长度，end_time 未设则取当前时刻。
@@ -747,6 +781,21 @@ def export_timeseries(metrics: MetricsCalculator, trial_dir: str) -> dict:
             "count": len(metrics.cmd_vel_data),
             "rows": [list(r) for r in metrics.cmd_vel_data],
         },
+        "confidence": {
+            "columns": ["wall_t", "loc_fitness"],
+            "count": len(metrics.confidence_data),
+            "rows": [list(r) for r in metrics.confidence_data],
+        },
+        "odom2map": {
+            "columns": ["sim_t", "x", "y"],
+            "count": len(metrics.odom2map_data),
+            "rows": [list(r) for r in metrics.odom2map_data],
+        },
+        "baselink2map": {
+            "columns": ["sim_t", "x", "y"],
+            "count": len(metrics.baselink2map_data),
+            "rows": [list(r) for r in metrics.baselink2map_data],
+        },
     }
     if metrics.goal_sent_time is not None:
         ts["meta"] = {
@@ -763,6 +812,9 @@ def export_timeseries(metrics: MetricsCalculator, trial_dir: str) -> dict:
         "odometry": "odom.csv",
         "odom_gt_paired": "odom_gt_paired.csv",
         "cmd_vel": "cmd_vel.csv",
+        "confidence": "confidence.csv",
+        "odom2map": "odom2map.csv",
+        "baselink2map": "baselink2map.csv",
     }
     csv_paths = []
     for key, filename in csv_map.items():
@@ -825,7 +877,7 @@ def write_trial_report(scenario_name: str, params: dict, metrics: dict,
     ts_paths = export_timeseries(metrics_calc, trial_dir)
     with open(report_path, "a") as f:
         f.write("\n## 原始时序数据\n\n")
-        f.write(f"- `timeseries.json` — GT / Odometry / 配对漂移 / cmd_vel\n")
+        f.write(f"- `timeseries.json` — GT / Odometry / 配对漂移 / cmd_vel / ICP置信度 / map→odom / map→base\n")
         for csv_path in ts_paths["csv"]:
             f.write(f"- `{os.path.basename(csv_path)}`\n")
         f.write("\n")

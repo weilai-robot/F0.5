@@ -17,8 +17,11 @@
 #   - conda 环境含 ROS2 Humble
 #
 # 产出:
-#   reports/  — JSON + Markdown 测试报告
-#   ci_logs/  — 各组件日志 (失败时上传)
+#   reports/run_<ts>/  — 本次 JSON + Markdown 测试报告 (每次运行独立目录)
+#   ci_logs/           — 各组件日志 (失败时上传)
+#
+# 注意: 本脚本以 ROS_DOMAIN_ID=0 启动全链路, 仅适合独占机器本地跑;
+#       共享服务器 (多用户/多 sim) 上不要直接使用, 走 tools/navsim 的隔离入口。
 # ============================================================
 set -euo pipefail
 
@@ -43,29 +46,35 @@ SCENARIO="${1:-all}"
 # ── PID 追踪 (用于 cleanup) ───────────────────────────────
 PIDS=()
 XVFB_PID=""
+XVFB_DISPLAY_FILE=""
 
 # ── cleanup 函数 ──────────────────────────────────────────
 cleanup() {
     cecho "\n${Y}[ci] 清理进程...${N}"
+    # 只清本脚本起的 PID: 不按名 pkill (共享机上会误杀他人的 sim/节点)
     for pid in "${PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
     [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null || true
-    # Safety net: 杀掉可能残留的相关进程
-    pkill -f "aimrt_main" 2>/dev/null || true
-    pkill -f "mujoco_lidar_bridge" 2>/dev/null || true
-    pkill -f "leg_odom_node" 2>/dev/null || true
+    [ -n "$XVFB_DISPLAY_FILE" ] && rm -f "$XVFB_DISPLAY_FILE"
     sleep 2
     cecho "${G}[ci] 清理完成${N}"
 }
 trap cleanup EXIT
 
 # ── 健康检查函数 ──────────────────────────────────────────
+# 先抓输出再 grep，不要写成 `ros2 ... | grep -q`：grep -q 命中即早退，
+# 会给 ros2 发 SIGPIPE，pipefail 下 pipeline 返回 141，把"已就绪"误判成未就绪。
 wait_for_topic() {
     local topic="$1" timeout="$2" label="$3"
     cecho "${B}[ci] 等待 ${label} (${timeout}s)...${N}"
-    local elapsed=0
-    while ! ros2 topic list 2>/dev/null | grep -q "$topic"; do
+    local elapsed=0 out
+    while true; do
+        out="$(ros2 topic list 2>/dev/null || true)"
+        if grep -qx "$topic" <<<"$out"; then
+            cecho "${G}[ci] ✓ ${label} 就绪${N}"
+            return 0
+        fi
         sleep 1
         elapsed=$((elapsed + 1))
         if [ "$elapsed" -ge "$timeout" ]; then
@@ -73,15 +82,18 @@ wait_for_topic() {
             return 1
         fi
     done
-    cecho "${G}[ci] ✓ ${label} 就绪${N}"
-    return 0
 }
 
 wait_for_action() {
     local action="$1" timeout="$2" label="$3"
     cecho "${B}[ci] 等待 ${label} (${timeout}s)...${N}"
-    local elapsed=0
-    while ! ros2 action list 2>/dev/null | grep -q "$action"; do
+    local elapsed=0 out
+    while true; do
+        out="$(ros2 action list 2>/dev/null || true)"
+        if grep -q "$action" <<<"$out"; then
+            cecho "${G}[ci] ✓ ${label} 就绪${N}"
+            return 0
+        fi
         sleep 1
         elapsed=$((elapsed + 1))
         if [ "$elapsed" -ge "$timeout" ]; then
@@ -89,8 +101,6 @@ wait_for_action() {
             return 1
         fi
     done
-    cecho "${G}[ci] ✓ ${label} 就绪${N}"
-    return 0
 }
 
 check_pid_alive() {
@@ -123,9 +133,13 @@ done
 # Source ROS2 + navigation workspace
 source "$SCRIPT_DIR/ros2_source.sh"
 if [ -f "${NAV_DIR}/install/setup.bash" ]; then
-    _prev_opts="$(set +o)"; set +u
+    # 只在 source 期间关 -u；不要整体 eval "$(set +o)"：命令替换子壳会清掉
+    # errexit，还原后本脚本（含后续阶段与 EXIT trap）会永久失去 set -e。
+    _prev_u=false
+    case $- in *u*) _prev_u=true ;; esac
+    set +u
     source "${NAV_DIR}/install/setup.bash"
-    eval "$_prev_opts"
+    [ "$_prev_u" = false ] || set -u
     cecho "${G}  ✓ navigation workspace${N}"
 else
     cecho "${R}[ERROR] navigation 未构建: ${NAV_DIR}/install/setup.bash${N}"
@@ -156,18 +170,21 @@ if ! command -v Xvfb &>/dev/null; then
     exit 1
 fi
 
-# 清理可能残留的锁文件 (上次 CI 非正常退出)
-rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
-# 清理残留进程
-pkill -f "Xvfb :99" 2>/dev/null || true
-sleep 0.5
-
-export DISPLAY=:99
-Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset \
+# 不按名 pkill 别人的 Xvfb, 不删 /tmp/.X*-lock; 让 Xvfb 自选空闲显示号并回报
+XVFB_DISPLAY_FILE="$(mktemp /tmp/ci_nav_xvfb_display.XXXXXX)"
+Xvfb -displayfd 3 -screen 0 1280x720x24 -ac +extension GLX +render -noreset \
+    3> "$XVFB_DISPLAY_FILE" \
     > "$CI_LOG_DIR/xvfb.log" 2>&1 &
 XVFB_PID=$!
-sleep 2
-if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+DISPLAY_NUM=""
+for _ in $(seq 1 50); do
+    # -displayfd 写的是整行显示号; 必须整行匹配, 避免读到日志里的其它数字
+    DISPLAY_NUM="$(grep -E '^[0-9]+$' "$XVFB_DISPLAY_FILE" 2>/dev/null | head -1 || true)"
+    [ -n "$DISPLAY_NUM" ] && break
+    sleep 0.1
+done
+export DISPLAY=":${DISPLAY_NUM:-}"
+if ! kill -0 "$XVFB_PID" 2>/dev/null || [ -z "$DISPLAY_NUM" ]; then
     cecho "${R}[ERROR] Xvfb 启动失败${N}"
     cecho "${Y}--- Xvfb 日志 ---${N}"
     cat "$CI_LOG_DIR/xvfb.log" 2>/dev/null || echo "(无日志)"
@@ -294,19 +311,24 @@ cecho "${G}  ✓ 已进入 walk_mode${N}"
 cecho "\n${B}[ci] 5/6 执行导航测试${N}"
 cecho "  场景: ${SCENARIO}"
 
+# 每次运行独立目录: 后续所有读取只看本次产出, 不会被上次残留的 latest.json 假绿
+RUN_DIR="${REPORT_DIR}/run_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$RUN_DIR"
+cecho "  报告目录: ${RUN_DIR}"
+
 TEST_EXIT_CODE=0
 if [ "$SCENARIO" = "all" ]; then
-    python3 "${SCRIPT_DIR}/nav_test_runner.py" --batch --report-dir "$REPORT_DIR" \
+    python3 "${SCRIPT_DIR}/nav_test_runner.py" --batch --report-dir "$RUN_DIR" \
         || TEST_EXIT_CODE=$?
 elif [ "$SCENARIO" = "custom" ]; then
     GOAL_X="${2:-5.0}"
     GOAL_Y="${3:-0.0}"
     python3 "${SCRIPT_DIR}/nav_test_runner.py" \
-        --goal-x "$GOAL_X" --goal-y "$GOAL_Y" --report-dir "$REPORT_DIR" \
+        --goal-x "$GOAL_X" --goal-y "$GOAL_Y" --report-dir "$RUN_DIR" \
         || TEST_EXIT_CODE=$?
 else
     python3 "${SCRIPT_DIR}/nav_test_runner.py" \
-        --scenario "$SCENARIO" --report-dir "$REPORT_DIR" \
+        --scenario "$SCENARIO" --report-dir "$RUN_DIR" \
         || TEST_EXIT_CODE=$?
 fi
 
@@ -315,18 +337,18 @@ fi
 # ============================================================
 cecho "\n${B}[ci] 6/6 测试结果${N}"
 
-if [ -f "$REPORT_DIR/latest.json" ]; then
-    cecho "${G}  报告目录: ${REPORT_DIR}/${N}"
-    ls -la "$REPORT_DIR"/ 2>/dev/null | tail -10
-elif ls "$REPORT_DIR"/*.json 1>/dev/null 2>&1; then
-    cecho "${G}  报告目录: ${REPORT_DIR}/${N}"
-    ls -la "$REPORT_DIR"/ 2>/dev/null | tail -10
+if [ -f "$RUN_DIR/latest.json" ]; then
+    cecho "${G}  报告目录: ${RUN_DIR}/${N}"
+    ls -la "$RUN_DIR"/ 2>/dev/null | tail -10
+elif ls "$RUN_DIR"/*.json 1>/dev/null 2>&1; then
+    cecho "${G}  报告目录: ${RUN_DIR}/${N}"
+    ls -la "$RUN_DIR"/ 2>/dev/null | tail -10
 else
     cecho "${R}  ✗ 未找到测试报告${N}"
 fi
 
 # 打印 batch 汇总表 (如果存在)
-BATCH_SUMMARY="$(ls -t "$REPORT_DIR"/batch_summary_*.json 2>/dev/null | head -1)"
+BATCH_SUMMARY="$(ls -t "$RUN_DIR"/batch_summary_*.json 2>/dev/null | head -1 || true)"
 if [ -n "$BATCH_SUMMARY" ]; then
     cecho "\n${G}═══════════════════════════════════════════${N}"
     python3 -c "
@@ -354,7 +376,7 @@ cecho "\n${Y} 日志目录: ${CI_LOG_DIR}/${N}"
 
 # ── 组件日志诊断 ──────────────────────────────────────────
 cecho "\n${B}[ci] 组件日志诊断${N}"
-DIAG_JSON="${REPORT_DIR}/ci_diagnostic.json"
+DIAG_JSON="${RUN_DIR}/ci_diagnostic.json"
 
 python3 -c "
 import json, os, re, glob
@@ -411,17 +433,20 @@ print(f'  诊断报告: ${DIAG_JSON}')
 # 从 JSON 结果判断导航测试是否通过 (nav_test_runner 自身 exit=0 不代表导航成功)
 NAV_PASS=true
 if [ "$SCENARIO" = "all" ]; then
-    BATCH_SUMMARY="$(ls -t "$REPORT_DIR"/batch_summary_*.json 2>/dev/null | head -1)"
-    if [ -n "$BATCH_SUMMARY" ]; then
+    BATCH_SUMMARY="$(ls -t "$RUN_DIR"/batch_summary_*.json 2>/dev/null | head -1 || true)"
+    if [ -n "$BATCH_SUMMARY" ] && [ -s "$BATCH_SUMMARY" ]; then
         FAIL_COUNT=$(python3 -c "
 import json
 with open('$BATCH_SUMMARY') as f: r=json.load(f)
 print(sum(1 for x in r if not x.get('metrics',{}).get('success')))
 " 2>/dev/null || echo "1")
         [ "$FAIL_COUNT" -gt 0 ] && NAV_PASS=false
+    else
+        cecho "${R}[ci] ✗ 本轮 run 目录没有 batch 摘要，不能判绿${N}"
+        NAV_PASS=false
     fi
 else
-    LATEST_JSON="$(ls -t "$REPORT_DIR"/*/result.json 2>/dev/null | head -1)"
+    LATEST_JSON="$(ls -t "$RUN_DIR"/*/result.json 2>/dev/null | head -1 || true)"
     if [ -n "$LATEST_JSON" ]; then
         SUCCESS=$(python3 -c "
 import json
@@ -434,11 +459,17 @@ print(str(r.get('metrics',{}).get('success',False)).lower())
     fi
 fi
 
+# runner 自身非零退出 (崩溃/无报告) 同样判失败，不能只看 JSON 里的 success
+if [ "$TEST_EXIT_CODE" -ne 0 ]; then
+    cecho "${R}[ci] nav_test_runner 退出码 ${TEST_EXIT_CODE}${N}"
+    NAV_PASS=false
+fi
+
 if [ "$NAV_PASS" = true ]; then
     cecho "${G}[ci] ✓ 导航测试通过${N}"
     exit 0
 else
     cecho "${R}[ci] ✗ 导航测试失败 (详见上方指标)${N}"
-    cecho "${Y}  报告: ${REPORT_DIR}/${N}"
+    cecho "${Y}  报告: ${RUN_DIR}/${N}"
     exit 1
 fi

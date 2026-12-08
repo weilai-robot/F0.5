@@ -75,11 +75,15 @@ fi
 # ── source 或报错 ─────────────────────────────────────────
 if [ -n "$ROS2_FOUND" ]; then
     # ROS2 setup.bash 引用了 AMENT_TRACE_SETUP_FILES 等未初始化变量，
-    # 在 set -u 下会报错，临时关闭 nounset
-    _prev_opts="$(set +o)"
+    # 在 set -u 下会报错，临时关闭 nounset。
+    # 只动 -u、随后按调用方原状态恢复；不要用 _prev_opts="$(set +o)" 整体还原：
+    # bash 在命令替换子壳里会清掉 errexit，抓到的实际是 `set +o errexit`，
+    # eval 还原后调用方（各 set -e 脚本）会永久失去 set -e。
+    _prev_u=false
+    case $- in *u*) _prev_u=true ;; esac
     set +u
     source "$ROS2_FOUND"
-    eval "$_prev_opts"
+    [ "$_prev_u" = false ] || set -u
     export ROS2_FOUND
     echo -e "${_GREEN}[ros2]${_NC} ${ROS2_FOUND}"
 else

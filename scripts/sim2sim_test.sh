@@ -36,6 +36,10 @@ REPORT_DIR="${ROOT_DIR}/reports"
 DO_BUILD=true
 SCENARIOS=""
 SINGLE_GOAL=""
+SINGLE_X=""
+SINGLE_Y=""
+LAUNCH_PID=""
+STACK_LAUNCHED=false  # 仅在本脚本真正起栈后置 true，供 EXIT cleanup 判断归属
 READINESS_TIMEOUT=120  # 等待全栈就绪的超时秒数
 
 # --- 参数解析 ---
@@ -43,10 +47,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build)    DO_BUILD=false; shift ;;
         --scenarios)   SCENARIOS="$2"; shift 2 ;;
-        --single)      SINGLE_GOAL="$2 $3"; shift 3 ;;
+        --single)      SINGLE_X="$2"; SINGLE_Y="$3"; SINGLE_GOAL="$2 $3"; shift 3 ;;
         --report-dir)  REPORT_DIR="$2"; shift 2 ;;
         --help|-h)
-            head -22 "$0" | tail -20
+            head -18 "$0" | tail -16
             exit 0 ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
@@ -110,19 +114,105 @@ if [ ! -f "$MODEL_PATH" ]; then
 fi
 echo -e "${GREEN}  ✓ Scene model: ${MODEL_PATH}${NC}"
 
+# ROS/navigation 环境必须在建栈之前 source：Phase 2 的退净检测与 Phase 3 就绪
+# 检测都依赖 ros2 CLI，且全新构建时 install/setup.bash 要在 build 之后才存在。
+# setup.bash 会在 set -u 下引用未绑定变量（如 COLCON_TRACE）导致整脚本静默退出，
+# 因此只在 source 期间临时关 -u。不要用 _prev_opts="$(set +o)" 整体还原：
+# bash 在命令替换子壳里会清掉 errexit，抓到的实际是 `set +o errexit`，
+# eval 还原后整个脚本从此失去 set -e（Phase 4 失败不再中止、EXIT trap 形同虚设）。
+source_setup() {
+    local file=$1
+    set +u
+    source "$file"
+    set -u
+}
+if [ -z "${ROS_SETUP_BASH:-}" ]; then
+    if [ -f "${CONDA_PREFIX:-}/ros_humble/setup.bash" ]; then
+        ROS_SETUP_BASH="${CONDA_PREFIX}/ros_humble/setup.bash"
+    elif [ -f /opt/ros/humble/setup.bash ]; then
+        ROS_SETUP_BASH="/opt/ros/humble/setup.bash"
+    fi
+fi
+if [ -n "${ROS_SETUP_BASH:-}" ] && [ -f "${ROS_SETUP_BASH}" ]; then
+    source_setup "${ROS_SETUP_BASH}"
+fi
+if [ -f "${NAV_DIR}/install/setup.bash" ]; then
+    source_setup "${NAV_DIR}/install/setup.bash"
+fi
+
+# 两个 setup 都不存在时，ros2 命令缺失会让退净检测"秒过"，最终在 Phase 3
+# 空等 120s 报误导性的 not ready；这里提前拦截。
+command -v ros2 >/dev/null || {
+    echo -e "${RED}[ERROR] ros2 不可用：请确认 ROS_SETUP_BASH 或 /opt/ros/humble/setup.bash${NC}"
+    exit 1
+}
+
+# 先抓取输出再 grep，避免 grep -q 提前退出触发 SIGPIPE + pipefail 误判
+check_topic() {
+    local out
+    out="$(ros2 topic list 2>/dev/null || true)"
+    grep -qx "$1" <<<"$out"
+}
+
+check_action() {
+    local out
+    out="$(ros2 action list 2>/dev/null || true)"
+    grep -q "$1" <<<"$out"
+}
+
+# 异常退出兜底：Phase 4 失败时 set -e 会跳过 Phase 5，残留 tmux 栈白占共享机。
+# 仅当本脚本真正起过栈 (STACK_LAUNCHED=true) 才清理，Phase 1 失败时不会误杀
+# 他人已在运行的 =f1_sim_nav；不按名 pkill。
+cleanup() {
+    local rc=$?
+    if [ "${STACK_LAUNCHED:-false}" = true ]; then
+        echo -e "\n${YELLOW}[cleanup] 脚本异常退出，清理本脚本启动的仿真栈...${NC}"
+        tmux kill-session -t "=${SESSION_NAME}" 2>/dev/null || true
+        kill "${LAUNCH_PID:-}" 2>/dev/null || true
+        STACK_LAUNCHED=false
+    fi
+    return "$rc"
+}
+trap cleanup EXIT
+
 # ============================================================
 # Phase 2: Cleanup existing session & Launch sim stack
 # ============================================================
 echo -e "\n${BOLD}[Phase 2] Launch Simulation Stack${NC}"
 
-if tmux has-session -t "${SESSION_NAME}" 2>/dev/null; then
+# 精确匹配，避免误中 f1_sim_nav_keepalive 等前缀同名会话
+if tmux has-session -t "=${SESSION_NAME}" 2>/dev/null; then
     echo -e "${YELLOW}  → Killing existing session: ${SESSION_NAME}${NC}"
-    tmux kill-session -t "${SESSION_NAME}"
-    sleep 2
+    tmux kill-session -t "=${SESSION_NAME}"
+fi
+
+# 重启 ROS daemon，丢弃旧栈 participant 尚未过期的图缓存/发现租约；
+# 否则旧栈 topic/action 会在其进程已死后继续可见，造成就绪假绿。
+ros2 daemon stop >/dev/null 2>&1 || true
+ros2 daemon start >/dev/null 2>&1 || true
+
+# 轮询确认旧栈已退净（最多 30s）：/mujoco/ground_truth 与 navigate_to_pose
+# 任一仍在图中就拒绝启动新栈，避免新旧两栈同域交叠。
+STACK_CLEAN=false
+for i in $(seq 1 30); do
+    if ! check_topic "/mujoco/ground_truth" && ! check_action "navigate_to_pose"; then
+        STACK_CLEAN=true
+        break
+    fi
+    echo -e "${YELLOW}  ... waiting for old stack to exit (${i}/30s)${NC}"
+    sleep 1
+done
+if [ "$STACK_CLEAN" = false ]; then
+    echo -e "${RED}[ERROR] 本机 domain 0 上仍可见 /mujoco/ground_truth 或 navigate_to_pose${NC}"
+    echo -e "${RED}        （可能为旧栈或他人会话）30s 内未退净，拒绝同域交叠，脚本中止${NC}"
+    echo "  疑似残留进程（仅供排查，勿直接 kill；请按属主/自有 PID 处置）："
+    pgrep -a -f 'aimrt_main|nav2_|fastlio|mujoco' 2>/dev/null | head -20 || true
+    exit 1
 fi
 
 echo -e "${YELLOW}  → Starting run_mujoco_nav.sh (aimrt + lidar + fastlio + nav2 + octomap + leg_odom)...${NC}"
 cd "$ROOT_DIR"
+STACK_LAUNCHED=true
 bash scripts/run_mujoco_nav.sh &
 LAUNCH_PID=$!
 
@@ -133,31 +223,19 @@ echo -e "${YELLOW}  → Waiting for sim stack to initialize...${NC}"
 # ============================================================
 echo -e "\n${BOLD}[Phase 3] Wait for Readiness${NC}"
 
-# Detect ROS2
-if [ -z "${ROS_SETUP_BASH:-}" ]; then
-    if [ -f "${CONDA_PREFIX:-}/ros_humble/setup.bash" ]; then
-        ROS_SETUP_BASH="${CONDA_PREFIX}/ros_humble/setup.bash"
-    elif [ -f /opt/ros/humble/setup.bash ]; then
-        ROS_SETUP_BASH="/opt/ros/humble/setup.bash"
-    fi
-fi
-source "${ROS_SETUP_BASH}" 2>/dev/null || true
-[ -f "${NAV_DIR}/install/setup.bash" ] && source "${NAV_DIR}/install/setup.bash"
-
-check_topic() {
-    ros2 topic list 2>/dev/null | grep -q "$1"
-}
-
-check_action() {
-    ros2 action list 2>/dev/null | grep -q "$1"
-}
-
+# 连续 3 拍同时满足才放行，避免单拍读到旧栈/daemon 缓存造成假绿
 READY=false
+READY_STREAK=0
 for i in $(seq 1 $READINESS_TIMEOUT); do
     if check_topic "/mujoco/ground_truth" && check_action "navigate_to_pose"; then
-        READY=true
-        echo -e "${GREEN}  ✓ All components ready (${i}s)${NC}"
-        break
+        READY_STREAK=$((READY_STREAK + 1))
+        if [ "$READY_STREAK" -ge 3 ]; then
+            READY=true
+            echo -e "${GREEN}  ✓ All components ready (${i}s, 连续 ${READY_STREAK} 拍)${NC}"
+            break
+        fi
+    else
+        READY_STREAK=0
     fi
     # Print progress every 10s
     if [ $((i % 10)) -eq 0 ]; then
@@ -169,7 +247,7 @@ done
 if [ "$READY" = false ]; then
     echo -e "${RED}[ERROR] Sim stack not ready after ${READINESS_TIMEOUT}s${NC}"
     echo "  Missing topics/actions. Check tmux session:"
-    echo "    tmux attach -t ${SESSION_NAME}"
+    echo "    tmux attach -t '=${SESSION_NAME}'"
     exit 1
 fi
 
@@ -186,7 +264,8 @@ cd "$ROOT_DIR"
 
 if [ -n "$SINGLE_GOAL" ]; then
     echo -e "${YELLOW}  → Single goal: ${SINGLE_GOAL}${NC}"
-    bash scripts/send_nav_goal.sh $SINGLE_GOAL
+    # 分开传参: send_nav_goal.sh 按 $1/$2 解析, 不能把 "x y" 拼成一个参数
+    bash scripts/send_nav_goal.sh "$SINGLE_X" "$SINGLE_Y"
 
 elif [ -n "$SCENARIOS" ]; then
     echo -e "${YELLOW}  → Selected scenarios: ${SCENARIOS}${NC}"
@@ -208,13 +287,14 @@ fi
 # ============================================================
 echo -e "\n${BOLD}[Phase 5] Teardown${NC}"
 
-if tmux has-session -t "${SESSION_NAME}" 2>/dev/null; then
-    tmux kill-session -t "${SESSION_NAME}"
+if tmux has-session -t "=${SESSION_NAME}" 2>/dev/null; then
+    tmux kill-session -t "=${SESSION_NAME}"
     echo -e "${GREEN}  ✓ tmux session killed${NC}"
 fi
 
 # Kill background launcher
-kill $LAUNCH_PID 2>/dev/null || true
+kill "${LAUNCH_PID:-}" 2>/dev/null || true
+STACK_LAUNCHED=false
 
 # ============================================================
 # Phase 6: Summary
@@ -224,7 +304,7 @@ echo -e "${GREEN}  Reports saved to: ${REPORT_DIR}${NC}"
 echo ""
 
 # Find latest batch summary or individual reports
-LATEST_JSON=$(ls -t "${REPORT_DIR}"/*.json 2>/dev/null | head -1)
+LATEST_JSON="$(ls -t "${REPORT_DIR}"/batch_summary_*.json "${REPORT_DIR}"/*/result.json 2>/dev/null | head -1 || true)"
 if [ -n "$LATEST_JSON" ]; then
     echo -e "${CYAN}  Latest result: ${LATEST_JSON}${NC}"
     # Try to show a quick summary

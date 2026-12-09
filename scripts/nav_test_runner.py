@@ -70,6 +70,12 @@ class MetricsCalculator:
     FALL_Z_THRESHOLD = 0.35      # base_z < 0.35m → 摔倒
     FALL_ANGLE_THRESHOLD = math.radians(45)  # pitch/roll > 45° → 摔倒
 
+    # 导航成功判据: GT 端点到目标 < 0.45m。
+    # 0.35 是 nav2 goal checker 自身的容差, 但 nav2 用的是自身定位估计判定; 与 MuJoCo
+    # GT 同刻残余中位 6cm / p95 11cm, 一两厘米的差不该翻转成败 → 加 0.10m 余量。
+    # 摔倒/碰撞仍一票否决, 不受此余量影响。
+    SUCCESS_GOAL_DIST_M = 0.45
+
     def __init__(self):
         # ground truth 数据
         self.gt_data = []        # [(sim_time, x, y, z, roll, pitch, yaw, rtf, collisions, cum_dist)]
@@ -183,7 +189,7 @@ class MetricsCalculator:
         goal_dist = math.sqrt((final_x - goal_x)**2 + (final_y - goal_y)**2)
 
         m["position_error_m"] = round(goal_dist, 3)
-        m["success"] = (not self.fall_detected) and (m["collisions"] == 0) and (goal_dist < 0.35)
+        m["success"] = (not self.fall_detected) and (m["collisions"] == 0) and (goal_dist < self.SUCCESS_GOAL_DIST_M)
 
         # === 规划时间: goal发出 → 首次有速度输出 ===
         if self.goal_sent_time and self.first_motion_time:
@@ -731,8 +737,8 @@ def format_report(scenario_name: str, scenario_desc: str, params: dict,
         f"|------|-----|------|------|",
         f"| **摔倒** | {'是' if metrics.get('fall') else '否'} | {fall_icon} | z<{0.35}m 或 pitch/roll >45° |",
         f"| **碰撞** | {metrics.get('collisions', '?')} 次 | {collision_icon} | robot vs environment (排除地面) |",
-        f"| **导航成功** | {'是' if metrics.get('success') else '否'} | {status_icon} | 未摔未撞且距离<0.35m |",
-        f"| **位置误差** | {metrics.get('position_error_m', '?')} m | {PASS if (metrics.get('position_error_m') is not None and metrics['position_error_m'] < 0.35) else FAIL} | 真实位置 vs 目标 |",
+        f"| **导航成功** | {'是' if metrics.get('success') else '否'} | {status_icon} | 未摔未撞且距离<{MetricsCalculator.SUCCESS_GOAL_DIST_M}m |",
+        f"| **位置误差** | {metrics.get('position_error_m', '?')} m | {PASS if (metrics.get('position_error_m') is not None and metrics['position_error_m'] < MetricsCalculator.SUCCESS_GOAL_DIST_M) else FAIL} | 真实位置 vs 目标 |",
         # 稳定后误差=尾录结束(result+尾录窗)时刻 GT 距离：与判成功距离对比可看
         # 缓降滑行/到达后摔倒的最终落点（102124/130205 系列），信息项不判定
         f"| **稳定后误差** | {metrics['settled_pos_err_m'] if metrics.get('settled_pos_err_m') is not None else 'N/A'} m | — | 尾录结束真实位置 vs 目标（result+{metrics.get('tail_record_s') or 5}s） |",

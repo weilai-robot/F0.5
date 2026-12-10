@@ -169,7 +169,7 @@ def analyze_results(results_dir):
     # ── 2. 逐场景分析 ──
     report_lines.append("## 场景结果")
     report_lines.append("")
-    report_lines.append("| 场景 | 结果 | 摔倒 | 碰撞 | 位置误差(m) | SLAM漂移mean(m) | 线Jerk | RTF |")
+    report_lines.append("| 场景 | 结果 | 摔倒 | 碰撞 | 位置误差(m) | 定位误差mean(m) | 线Jerk | RTF |")
     report_lines.append("|------|------|------|------|-----------|---------------|--------|-----|")
 
     for r in test_results:
@@ -179,7 +179,10 @@ def analyze_results(results_dir):
         fall = "是" if m.get("fall") else "否"
         col = m.get("collisions", "?")
         err = m.get("position_error_m", "?")
-        drift = m.get("drift_mean_m", "?")
+        drift = m.get("drift_mean_m")
+        drift = "N/A" if drift is None else str(drift)
+        if m.get("drift_source") == "odom_fallback":
+            drift += "(降级)"      # 定位节点零样本, 该值=纯里程计口径, 不可与 loc 口径横比
         jerk = m.get("linear_jerk_rms", "?")
         rtf = m.get("rtf_mean", "?")
         report_lines.append(f"| {name} | {succ} | {fall} | {col} | {err} | {drift} | {jerk} | {rtf} |")
@@ -222,21 +225,26 @@ def analyze_results(results_dir):
             if m.get("collisions", 0) > 0:
                 report_lines.append(f"- **碰撞**: {m['collisions']} 次")
 
-            # SLAM 漂移
+            # 定位误差 (/baselink2map; ICP 缺失时 runner 降级为 /Odometry 并标 drift_source)
             drift_mean = m.get("drift_mean_m")
             if drift_mean is not None and drift_mean > 0.5:
-                drift_curve = diag.get("drift_curve", [])
-                report_lines.append(f"- **SLAM 漂移严重**: mean={drift_mean}m max={m.get('drift_max_m', '?')}m")
+                drift_curve = diag.get("drift_curve") or []
+                if not drift_curve and m.get("drift_source") == "odom_fallback":
+                    # 降级时 drift_curve(loc)为空, 用里程计曲线画趋势, 避免"降级无图"
+                    drift_curve = diag.get("fastlio2_drift_curve") or []
+                drift_src = "里程计降级" if m.get("drift_source") == "odom_fallback" else "ICP∘FastLIO2"
+                report_lines.append(
+                    f"- **定位误差偏大** ({drift_src}): mean={drift_mean}m max={m.get('drift_max_m', '?')}m")
                 if drift_curve:
                     first_d = drift_curve[0][1] if drift_curve else 0
                     last_d = drift_curve[-1][1] if drift_curve else 0
                     mid_d = drift_curve[len(drift_curve)//2][1] if drift_curve else 0
                     if last_d > mid_d * 2 > first_d * 5:
-                        report_lines.append("  - **漂移趋势: 指数发散** — FastLIO2 里程计积分发散, 可能原因: LiDAR 数据质量差 / IMU 偏置 / 时间同步错误")
+                        report_lines.append("  - **误差趋势: 指数发散** — 定位输出持续偏离 GT, 可能原因: LiDAR 数据质量差 / IMU 偏置 / 时间同步错误")
                     elif last_d > first_d * 10 and abs(last_d - mid_d) < last_d * 0.3:
-                        report_lines.append("  - **漂移趋势: 线性增长** — 可能原因: 标定误差 / 常值偏置积累")
+                        report_lines.append("  - **误差趋势: 线性增长** — 可能原因: 标定误差 / 常值偏置积累")
                     elif any(abs(drift_curve[i][1] - drift_curve[i-1][1]) > 50 for i in range(1, len(drift_curve))):
-                        report_lines.append("  - **漂移趋势: 突变跳变** — ICP 定位回环或跳变, 可能原因: 初始定位错误 / 点云匹配失败")
+                        report_lines.append("  - **误差趋势: 突变跳变** — ICP 定位纠正或跳变, 可能原因: 初始定位错误 / 点云匹配失败")
 
             # cmd_vel 异常
             jerk = m.get("linear_jerk_rms")

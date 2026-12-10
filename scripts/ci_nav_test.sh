@@ -355,7 +355,7 @@ if [ -n "$BATCH_SUMMARY" ]; then
 import json, sys
 with open('$BATCH_SUMMARY') as f:
     results = json.load(f)
-print(f\"{'场景':<25} {'成功':<6} {'摔倒':<6} {'碰撞':<6} {'误差(m)':<10} {'漂移(m)':<10}\")
+print(f\"{'场景':<25} {'成功':<6} {'摔倒':<6} {'碰撞':<6} {'误差(m)':<10} {'定位误差(m)':<13}\")
 print('─' * 75)
 for r in results:
     m = r.get('metrics', {})
@@ -364,7 +364,10 @@ for r in results:
     fall = '是' if m.get('fall') else '否'
     col = str(m.get('collisions', '?'))
     err = str(m.get('position_error_m', '?'))
-    drift = str(m.get('drift_mean_m', '?'))
+    drift = m.get('drift_mean_m')
+    drift = 'N/A' if drift is None else str(drift)
+    if m.get('drift_source') == 'odom_fallback':
+        drift += '(降级)'  # 定位节点零样本, 纯里程计口径
     print(f'{name:<25} {succ:<6} {fall:<6} {col:<6} {err:<10} {drift:<10}')
 pass_count = sum(1 for r in results if r.get('metrics', {}).get('success'))
 print(f'\n通过率: {pass_count}/{len(results)}')

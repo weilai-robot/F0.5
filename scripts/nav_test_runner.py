@@ -31,7 +31,8 @@ Ctrl+C: 中断后仍会把已采集数据写入上述目录 (result_status=INTER
 指标:
   P0: 摔倒率, 碰撞次数
   P1: 导航成功率, 位置精度,
-      定位误差 drift_* (= loc_drift_*, /baselink2map vs GT, ICP 纠正后的真实定位),
+      定位误差 drift_* (= loc_drift_*, /baselink2map vs GT, ICP 纠正后的真实定位;
+       仅当 /baselink2map 零样本时降级为 /Odometry vs GT, 见 drift_source),
       里程计漂移 fastlio2_drift_* (= odom_drift_*, /Odometry vs GT, FastLIO2 原始输出, 不含 ICP)
   P2: 速度jerk, 路径效率, 完成时间
   性能: RTF, CPU/内存 (可选 pidstat)
@@ -233,8 +234,19 @@ class MetricsCalculator:
         #                          (如 r2s spawn yaw=90°, 该值会被整段旋转污染)
         loc_stats = self._err_stats([d[5] for d in term_loc])
         odom_stats = self._err_stats([d[5] for d in term_odom])
+        # drift_* 主口径 = /baselink2map。若它完全无样本 (open3d_loc 没起 / 节点中途死),
+        # 导航实际完全靠里程计定位, 主指标降级为 /Odometry vs GT (即旧 drift 语义),
+        # 并写 drift_source 让下游可判。部分样本不降级 (不做混合窗口, 防口径漂移)。
+        if loc_stats is not None:
+            drift_stats, m["drift_source"] = loc_stats, "loc"
+        elif odom_stats is not None:
+            drift_stats, m["drift_source"] = odom_stats, "odom_fallback"
+            print("[warn] /baselink2map 零样本 (ICP/定位节点未起?), "
+                  "drift_* 降级为 /Odometry vs GT —— 纯里程计定位口径, 跨版本不可比")
+        else:
+            drift_stats, m["drift_source"] = None, None
         for prefix, stats in (
-            ("loc_drift", loc_stats), ("drift", loc_stats),
+            ("loc_drift", loc_stats), ("drift", drift_stats),
             ("fastlio2_drift", odom_stats), ("odom_drift", odom_stats),
         ):
             for k in ("mean", "rms", "max", "p95"):
@@ -782,7 +794,7 @@ def format_report(scenario_name: str, scenario_desc: str, params: dict,
         # 稳定后误差=尾录结束(result+尾录窗)时刻 GT 距离：与判成功距离对比可看
         # 缓降滑行/到达后摔倒的最终落点（102124/130205 系列），信息项不判定
         f"| **稳定后误差** | {metrics['settled_pos_err_m'] if metrics.get('settled_pos_err_m') is not None else 'N/A'} m | — | 尾录结束真实位置 vs 目标（result+{metrics.get('tail_record_s') or 5}s） |",
-        f"| **定位误差** (ICP纠正后, 真正的 drift) | mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m p95={metrics.get('drift_p95_m', 'N/A')}m | {WARN if metrics.get('drift_mean_m') is not None and metrics['drift_mean_m'] > 0.3 else (PASS if metrics.get('drift_mean_m') is not None else '—')} | /baselink2map (ICP∘FastLIO2, map系) vs ground truth (逐帧) |",
+        f"| **定位误差** ({'ICP缺失, 降级里程计' if metrics.get('drift_source') == 'odom_fallback' else 'ICP纠正后, 真正的 drift'}) | mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m p95={metrics.get('drift_p95_m', 'N/A')}m | {WARN if metrics.get('drift_mean_m') is not None and metrics['drift_mean_m'] > 0.3 else (PASS if metrics.get('drift_mean_m') is not None else '—')} | {'/Odometry 降级 (无 /baselink2map)' if metrics.get('drift_source') == 'odom_fallback' else '/baselink2map (ICP∘FastLIO2, map系)'} vs ground truth (逐帧) |",
         f"| **里程计漂移** (FastLIO2, 不含 ICP) | mean={metrics.get('fastlio2_drift_mean_m', 'N/A')}m max={metrics.get('fastlio2_drift_max_m', 'N/A')}m p95={metrics.get('fastlio2_drift_p95_m', 'N/A')}m | — | /Odometry vs ground truth (逐帧); 起点非 map 原点/朝向差时含初始偏置 |",
         f"| **规划时间** | {metrics.get('plan_time_s', 'N/A')} s | — | goal发出 → 首次有速度输出 |",
         f"| **完成时间** | {metrics.get('completion_time_s', '?')} s | — | sim_time |",
@@ -1150,7 +1162,8 @@ def run_single_test(scenario_name: str, params: dict, report_dir: str) -> dict:
     print(f"  位置误差: {metrics.get('position_error_m', '?')} m")
     if metrics.get('settled_pos_err_m') is not None:
         print(f"  稳定后误差: {metrics['settled_pos_err_m']} m (尾录结束 result+{metrics.get('tail_record_s') or 5}s)")
-    print(f"  定位误差(ICP后, 真正drift): mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m")
+    _loc_label = "ICP后, 真正drift" if metrics.get('drift_source') != 'odom_fallback' else "ICP缺失, 降级里程计"
+    print(f"  定位误差({_loc_label}): mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m")
     print(f"  里程计漂移(FastLIO2): mean={metrics.get('fastlio2_drift_mean_m', 'N/A')}m max={metrics.get('fastlio2_drift_max_m', 'N/A')}m")
     print(f"  规划时间: {metrics.get('plan_time_s', 'N/A')}s")
     print(f"  路径效率: {metrics.get('path_efficiency', 'N/A')}")

@@ -14,7 +14,7 @@ nav_test_runner.py — 导航仿真自动化测试 + 指标计算
     result.json       — 汇总指标
     report.md         — 可读报告
     timeseries.json   — 逐帧 GT/odom/cmd_vel
-    gt.csv / odom.csv / odom_gt_paired.csv / cmd_vel.csv /
+    gt.csv / odom.csv / odom_gt_paired.csv / loc_gt_paired.csv / cmd_vel.csv /
     confidence.csv / odom2map.csv / baselink2map.csv
     pidstat.log       — 可选
   reports/latest → 最近一次试验目录
@@ -30,7 +30,9 @@ Ctrl+C: 中断后仍会把已采集数据写入上述目录 (result_status=INTER
 
 指标:
   P0: 摔倒率, 碰撞次数
-  P1: 导航成功率, 位置精度, SLAM漂移
+  P1: 导航成功率, 位置精度,
+      定位误差 drift_* (= loc_drift_*, /baselink2map vs GT, ICP 纠正后的真实定位),
+      里程计漂移 fastlio2_drift_* (= odom_drift_*, /Odometry vs GT, FastLIO2 原始输出, 不含 ICP)
   P2: 速度jerk, 路径效率, 完成时间
   性能: RTF, CPU/内存 (可选 pidstat)
 """
@@ -89,6 +91,8 @@ class MetricsCalculator:
         self.confidence_data = []   # [(wall_t, loc_fitness)]
         self.odom2map_data = []     # [(sim_t, x, y)]
         self.baselink2map_data = [] # [(sim_t, x, y)] ICP 纠正后的 map 系位姿
+        # 定位误差逐帧配对: ICP 纠正后的 map 系位姿 vs GT (真正的定位误差)
+        self.loc_paired_data = []   # [(sim_t, gt_x, gt_y, loc_x, loc_y, err_xy)]
 
         self.start_time = None     # goal 发出时刻 (wall clock)
         self.goal_sent_time = None  # goal 发出时刻 (wall clock, 用于 plan_time)
@@ -153,6 +157,27 @@ class MetricsCalculator:
     def add_baselink2map(self, sim_time: float, x: float, y: float):
         """ICP 纠正后的 map 系位姿 (map→odom ∘ odom→base)"""
         self.baselink2map_data.append((sim_time, x, y))
+        # 与 GT 逐帧配对 (时间最近邻, 窗口 0.1s) → 定位误差
+        if self.gt_data:
+            best_gt = min(self.gt_data, key=lambda g: abs(g[0] - sim_time))
+            if abs(best_gt[0] - sim_time) < 0.1:
+                err = math.sqrt((x - best_gt[1])**2 + (y - best_gt[2])**2)
+                self.loc_paired_data.append(
+                    (sim_time, best_gt[1], best_gt[2], x, y, err))
+
+    @staticmethod
+    def _err_stats(errs: list) -> dict | None:
+        """误差序列 → mean/rms/max/p95 (m)"""
+        if not errs:
+            return None
+        import numpy as np
+        a = np.array(errs)
+        return {
+            "mean": round(float(a.mean()), 4),
+            "rms": round(float(np.sqrt((a**2).mean())), 4),
+            "max": round(float(a.max()), 4),
+            "p95": round(float(np.sort(a)[int(len(a)*0.95)]), 4),
+        }
 
     def compute_metrics(self, goal_x: float, goal_y: float, timeout_sec: float) -> dict:
         """计算全部指标"""
@@ -165,11 +190,13 @@ class MetricsCalculator:
             term_gt = self.gt_data[:self.terminal_gt_idx]
             term_sim_t = term_gt[-1][0]
             term_odom = [d for d in self.odom_paired_data if d[0] <= term_sim_t]
+            term_loc = [d for d in self.loc_paired_data if d[0] <= term_sim_t]
             term_cmd = [d for d in self.cmd_vel_data
                         if self.end_time is None or d[0] <= self.end_time]
         else:
             term_gt = self.gt_data
             term_odom = self.odom_paired_data
+            term_loc = self.loc_paired_data
             # 未锁终帧（如 NO_GT）也不能把尾录窗的命令算进主指标
             term_cmd = [d for d in self.cmd_vel_data
                         if self.end_time is None or d[0] <= self.end_time]
@@ -197,23 +224,31 @@ class MetricsCalculator:
         else:
             m["plan_time_s"] = None
 
-        # === 定位精度: 逐帧 GT vs odom 漂移统计 ===
-        if len(term_odom) > 0:
-            import numpy as np
-            drifts = np.array([d[5] for d in term_odom])
-            m["drift_mean_m"] = round(float(drifts.mean()), 4)
-            m["drift_rms_m"] = round(float(np.sqrt((drifts**2).mean())), 4)
-            m["drift_max_m"] = round(float(drifts.max()), 4)
-            sorted_d = np.sort(drifts)
-            m["drift_p95_m"] = round(float(sorted_d[int(len(sorted_d)*0.95)]), 4)
-        else:
-            m["drift_mean_m"] = None
-            m["drift_rms_m"] = None
-            m["drift_max_m"] = None
-            m["drift_p95_m"] = None
+        # === 定位精度 ===
+        # 两套口径, 逐帧配对 GT:
+        #   drift_* = loc_drift_* : /baselink2map (ICP ∘ FastLIO2, map 系) ——
+        #                          真正的定位误差; 沿用旧字段名, 下游 scorer/loop 直接看这个
+        #   fastlio2_drift_* = odom_drift_* : /Odometry (FastLIO2 原始输出, 不含 ICP) ——
+        #                          里程计漂移; 起点不在 map 原点 / 朝向不同时含初始坐标系偏置
+        #                          (如 r2s spawn yaw=90°, 该值会被整段旋转污染)
+        loc_stats = self._err_stats([d[5] for d in term_loc])
+        odom_stats = self._err_stats([d[5] for d in term_odom])
+        for prefix, stats in (
+            ("loc_drift", loc_stats), ("drift", loc_stats),
+            ("fastlio2_drift", odom_stats), ("odom_drift", odom_stats),
+        ):
+            for k in ("mean", "rms", "max", "p95"):
+                m[f"{prefix}_{k}_m"] = stats[k] if stats else None
+        m["slam_drift_m"] = m["drift_max_m"]  # 兼容旧字段名 (仅末帧)
 
-        # 兼容旧字段名 (仅末帧)
-        m["slam_drift_m"] = m["drift_max_m"]
+        m["loc_drift_samples"] = len(term_loc)
+        m["fastlio2_drift_samples"] = len(term_odom)
+        m["odom_drift_samples"] = len(term_odom)
+        if self.confidence_data:
+            m["loc_confidence_median"] = round(
+                float(sorted(d[1] for d in self.confidence_data)[len(self.confidence_data)//2]), 4)
+        else:
+            m["loc_confidence_median"] = None
 
         # === P2: 完成时间/路径效率/jerk ===
         if self.start_time and self.end_time:
@@ -305,9 +340,14 @@ class MetricsCalculator:
                       for d in downsample(self.odom_paired_data)]
         diag["trajectory_odom"] = [[d[0], d[3], d[4]] for d in downsample(self.odom_paired_data)]
 
-        # ── 漂移曲线 ──────────────────────────────────
-        drift_curve = [[d[0], round(d[5], 3)] for d in downsample(self.odom_paired_data)]
-        diag["drift_curve"] = drift_curve
+        # ── 定位误差曲线 (ICP 纠正后 /baselink2map vs GT) —— 真正的 drift ──
+        loc_curve = [[d[0], round(d[5], 3)] for d in downsample(self.loc_paired_data)]
+        diag["drift_curve"] = loc_curve          # 旧字段名: 现在指向真实定位误差
+        diag["loc_drift_curve"] = loc_curve
+        # ── 里程计漂移曲线 (FastLIO2 /Odometry vs GT, 不含 ICP) ──
+        odom_curve = [[d[0], round(d[5], 3)] for d in downsample(self.odom_paired_data)]
+        diag["fastlio2_drift_curve"] = odom_curve
+        diag["odom_drift_curve"] = odom_curve
 
         # ── cmd_vel 曲线 ──────────────────────────────
         if self.goal_sent_time:
@@ -742,7 +782,8 @@ def format_report(scenario_name: str, scenario_desc: str, params: dict,
         # 稳定后误差=尾录结束(result+尾录窗)时刻 GT 距离：与判成功距离对比可看
         # 缓降滑行/到达后摔倒的最终落点（102124/130205 系列），信息项不判定
         f"| **稳定后误差** | {metrics['settled_pos_err_m'] if metrics.get('settled_pos_err_m') is not None else 'N/A'} m | — | 尾录结束真实位置 vs 目标（result+{metrics.get('tail_record_s') or 5}s） |",
-        f"| **SLAM漂移** | mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m p95={metrics.get('drift_p95_m', 'N/A')}m | {WARN if metrics.get('drift_mean_m', 0) and metrics.get('drift_mean_m', 0) > 0.3 else PASS} | FastLIO2 估计 vs ground truth (逐帧) |",
+        f"| **定位误差** (ICP纠正后, 真正的 drift) | mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m p95={metrics.get('drift_p95_m', 'N/A')}m | {WARN if metrics.get('drift_mean_m') is not None and metrics['drift_mean_m'] > 0.3 else (PASS if metrics.get('drift_mean_m') is not None else '—')} | /baselink2map (ICP∘FastLIO2, map系) vs ground truth (逐帧) |",
+        f"| **里程计漂移** (FastLIO2, 不含 ICP) | mean={metrics.get('fastlio2_drift_mean_m', 'N/A')}m max={metrics.get('fastlio2_drift_max_m', 'N/A')}m p95={metrics.get('fastlio2_drift_p95_m', 'N/A')}m | — | /Odometry vs ground truth (逐帧); 起点非 map 原点/朝向差时含初始偏置 |",
         f"| **规划时间** | {metrics.get('plan_time_s', 'N/A')} s | — | goal发出 → 首次有速度输出 |",
         f"| **完成时间** | {metrics.get('completion_time_s', '?')} s | — | sim_time |",
         f"| **路径效率** | {metrics.get('path_efficiency', 'N/A')} | {PASS if metrics.get('path_efficiency', 0) and metrics.get('path_efficiency', 0) > 0.6 else WARN} | 直线/实际 (1.0=完美) |",
@@ -782,6 +823,11 @@ def export_timeseries(metrics: MetricsCalculator, trial_dir: str) -> dict:
             "count": len(metrics.odom_paired_data),
             "rows": [list(r) for r in metrics.odom_paired_data],
         },
+        "loc_gt_paired": {
+            "columns": ["sim_t", "gt_x", "gt_y", "loc_x", "loc_y", "err_xy_m"],
+            "count": len(metrics.loc_paired_data),
+            "rows": [list(r) for r in metrics.loc_paired_data],
+        },
         "cmd_vel": {
             "columns": ["wall_t", "vx", "vy", "wz"],
             "count": len(metrics.cmd_vel_data),
@@ -817,6 +863,7 @@ def export_timeseries(metrics: MetricsCalculator, trial_dir: str) -> dict:
         "ground_truth": "gt.csv",
         "odometry": "odom.csv",
         "odom_gt_paired": "odom_gt_paired.csv",
+        "loc_gt_paired": "loc_gt_paired.csv",
         "cmd_vel": "cmd_vel.csv",
         "confidence": "confidence.csv",
         "odom2map": "odom2map.csv",
@@ -883,7 +930,7 @@ def write_trial_report(scenario_name: str, params: dict, metrics: dict,
     ts_paths = export_timeseries(metrics_calc, trial_dir)
     with open(report_path, "a") as f:
         f.write("\n## 原始时序数据\n\n")
-        f.write(f"- `timeseries.json` — GT / Odometry / 配对漂移 / cmd_vel / ICP置信度 / map→odom / map→base\n")
+        f.write(f"- `timeseries.json` — GT / Odometry / 里程计漂移配对 / 定位误差配对 / cmd_vel / ICP置信度 / map→odom / map→base\n")
         for csv_path in ts_paths["csv"]:
             f.write(f"- `{os.path.basename(csv_path)}`\n")
         f.write("\n")
@@ -1103,7 +1150,8 @@ def run_single_test(scenario_name: str, params: dict, report_dir: str) -> dict:
     print(f"  位置误差: {metrics.get('position_error_m', '?')} m")
     if metrics.get('settled_pos_err_m') is not None:
         print(f"  稳定后误差: {metrics['settled_pos_err_m']} m (尾录结束 result+{metrics.get('tail_record_s') or 5}s)")
-    print(f"  SLAM漂移: mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m")
+    print(f"  定位误差(ICP后, 真正drift): mean={metrics.get('drift_mean_m', 'N/A')}m max={metrics.get('drift_max_m', 'N/A')}m")
+    print(f"  里程计漂移(FastLIO2): mean={metrics.get('fastlio2_drift_mean_m', 'N/A')}m max={metrics.get('fastlio2_drift_max_m', 'N/A')}m")
     print(f"  规划时间: {metrics.get('plan_time_s', 'N/A')}s")
     print(f"  路径效率: {metrics.get('path_efficiency', 'N/A')}")
     print(f"  速度范围: vmax={metrics.get('vmax_m_s', 'N/A')} vmin={metrics.get('vmin_m_s', 'N/A')} vmean={metrics.get('vmean_m_s', 'N/A')} m/s")
@@ -1170,7 +1218,7 @@ def main():
         print(f"\n{'='*80}")
         print(f"  批量测试汇总 ({len(all_results)} 个场景)")
         print(f"{'='*80}")
-        print(f"{'场景':<25} {'成功':<6} {'摔倒':<6} {'碰撞':<6} {'规划(s)':<8} {'漂移(m)':<10} {'vmax':<8} {'vmin':<8} {'R_min':<8}")
+        print(f"{'场景':<25} {'成功':<6} {'摔倒':<6} {'碰撞':<6} {'规划(s)':<8} {'定位误差(m)':<12} {'vmax':<8} {'vmin':<8} {'R_min':<8}")
         print(f"{'─'*90}")
         for r in all_results:
             m = r.get("metrics", {})
